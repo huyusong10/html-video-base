@@ -31,7 +31,7 @@
     <output id="status" role="status"></output>
   </main>
   <script type="module">
-    import { connectPlayer } from '../../runtime/base/js/player-host.mjs';
+    import { connectPlayer, playerUrl } from '../../runtime/base/js/player-host.mjs';
     import { mountToolbar } from './toolbar.mjs';
 
     const form = document.getElementById('choose');
@@ -43,16 +43,19 @@
     form.querySelector('span').textContent = chinese ? (traditional ? '課程網址' : '课程地址') : 'Course URL';
     form.querySelector('button').textContent = chinese ? (traditional ? '開啟' : '打开') : 'Open';
     const waiting = chinese ? (traditional ? '正在載入…' : '正在加载…') : 'Loading…';
-    const course = new URL(location.href).searchParams.get('course');
+    const parameters = new URL(location.href).searchParams;
+    const course = parameters.get('course');
+    const mode = parameters.get('mode') ?? 'standard';
     if (!course) form.hidden = false;
     else {
       const url = new URL(course, location.href);
       if (!['http:', 'https:'].includes(url.protocol)) throw new TypeError('Expected an HTTP(S) course URL');
       url.searchParams.set('controls', 'external');
       frame.hidden = false;
-      frame.src = url.href;
+      if (mode === 'sandbox') frame.setAttribute('sandbox', 'allow-scripts');
+      frame.src = playerUrl(url, { mode });
       status.textContent = waiting;
-      const connection = connectPlayer(frame, { container: document.getElementById('shell') });
+      const connection = connectPlayer(frame, { mode, container: document.getElementById('shell') });
       let unmount = () => {};
       connection.subscribe((player, error) => {
         unmount();

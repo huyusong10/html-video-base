@@ -1,5 +1,46 @@
 /* 父页面 SDK，可独立导入，不加载课程播放器和样式。 */
 const protocol = 'html-video-player-v1';
+const modes = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
+const modeParameter = 'html-video-mode';
+const hostParameter = 'html-video-host-origin';
+
+function embeddingMode(value = modes.STANDARD) {
+  if (!Object.values(modes).includes(value)) throw new TypeError('Unknown player embedding mode');
+  return value;
+}
+
+function hostOrigin(scope) {
+  const origin = scope.origin ?? new URL(scope.location.href).origin;
+  if (origin === 'null') return origin;
+  const url = new URL(origin);
+  if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin) {
+    throw new TypeError('An exact HTTP(S) host origin is required');
+  }
+  return origin;
+}
+
+// Declare policy before navigation so managed child sources can initialize before ready.
+export function playerUrl(src, options = {}) {
+  const mode = embeddingMode(options.mode);
+  const scope = options.window ?? globalThis;
+  const url = new URL(src, scope.location?.href);
+  if (!['http:', 'https:'].includes(url.protocol)) throw new TypeError('A player HTTP(S) URL is required');
+  const parameters = new URLSearchParams(url.hash.slice(1));
+  parameters.set(modeParameter, mode);
+  if (mode === modes.SANDBOX) parameters.set(hostParameter, hostOrigin(scope));
+  else parameters.delete(hostParameter);
+  url.hash = parameters.toString();
+  return url.href;
+}
+
+function validateDeclaredMode(iframe, mode) {
+  const source = new URL(iframe.src, iframe.ownerDocument.baseURI);
+  const declaration = new URLSearchParams(source.hash.slice(1)).get(modeParameter);
+  if (declaration !== null && embeddingMode(declaration) !== mode) {
+    throw new TypeError('Player startup mode does not match the connection mode');
+  }
+}
+
 
 function deferred() {
   let resolve, reject;
@@ -170,6 +211,8 @@ function remoteSession(port, hello, display) {
 }
 
 export function connectPlayer(iframe, options = {}) {
+  const mode = embeddingMode(options.mode);
+  validateDeclaredMode(iframe, mode);
   const target = new URL(options.origin || iframe.src, iframe.ownerDocument.baseURI);
   if (!['https:', 'http:'].includes(target.protocol)) throw new TypeError('A player HTTP(S) origin is required');
   if (!iframe.contentWindow) throw new TypeError('Attach the player iframe before connecting');
@@ -213,6 +256,11 @@ export function connectPlayer(iframe, options = {}) {
     if (message.type === 'closed') { waitForNavigation(); return; }
     if (message.type === 'error') { fail(remoteError(message.error)); return; }
     if (message.type !== 'ready') { session?.receive(message); return; }
+    if ((message.mode ?? modes.STANDARD) !== mode) {
+      fail(new DOMException('Player embedding mode does not match the host declaration', 'SecurityError'));
+      return;
+    }
+    session?.close();
     clearTimeout(timer);
     session = remoteSession(port, message, display);
     for (const waiter of waiters) waiter.resolve(session.player);
@@ -232,7 +280,7 @@ export function connectPlayer(iframe, options = {}) {
     local.onmessageerror = () => { if (port === local) fail(new Error('Unreadable player message')); };
     local.addEventListener('close', () => { if (port === local) fail(new DOMException('Player disconnected', 'AbortError')); });
     timer = setTimeout(() => fail(new DOMException('Player connection timed out', 'TimeoutError')), timeoutMs);
-    iframe.contentWindow.postMessage({ protocol }, target.origin, [channel.port2]);
+    iframe.contentWindow.postMessage({ protocol, mode }, mode === modes.SANDBOX ? '*' : target.origin, [channel.port2]);
   }
 
   function whenReady() {
@@ -245,7 +293,9 @@ export function connectPlayer(iframe, options = {}) {
 
   const parent = iframe.ownerDocument.defaultView;
   function reconnectRestoredCourse(event) {
-    if (event.origin !== target.origin || event.source !== iframe.contentWindow) return;
+    const expectedOrigin = mode === modes.SANDBOX ? 'null' : target.origin;
+    if (event.origin !== expectedOrigin || event.source !== iframe.contentWindow) return;
+    if ((event.data?.mode ?? modes.STANDARD) !== mode) return;
     if (event.data?.protocol === protocol && event.data.type === 'available') connect();
   }
   parent.addEventListener('message', reconnectRestoredCourse);

@@ -51,6 +51,33 @@ const stop = connection.subscribe((player, error) => {
 
 `container` 包含 iframe 和宿主底栏，以便一起全屏，省略时使用 iframe。默认从 iframe 地址推导课程 origin，重定向到其他 origin 的课程可显式传入 `origin`。连接限于 HTTP(S)。`timeoutMs` 默认 60000 毫秒，应覆盖课程首帧准备时间。可用 `await connection.whenReady()` 获取当前会话的播放器。持续挂载的底栏使用 `connection.subscribe()`，这样视频与 PPT 相互导航、iframe 刷新时都能取得新会话。旧会话的待处理调用以 `AbortError` 结束。移除宿主前调用 `stop()`、`unmount()` 和 `connection.disconnect()`。
 
+### 宿主显式声明嵌入模式
+
+`connectPlayer(iframe, { mode })` 支持 `standard` 和 `sandbox`。省略时保持 `standard`，兼容原有普通同源／跨源接入及旧版普通宿主协议，不根据握手失败自动降级。
+
+| 模式 | 浏览器环境 | 初始化校验 |
+|---|---|---|
+| `standard` | 课程保留真实 HTTP(S) 来源 | 精确课程来源；课程继续按同源或 `V.config.hostOrigins` 校验宿主 |
+| `sandbox` | 课程处于不透明来源 | 预期父子窗口、加载前声明的宿主来源和模式；握手后只通过专用 `MessagePort` 交换业务消息 |
+
+使用 `playerUrl()` 在设置 iframe 地址前声明启动模式。声明必须早于课程脚本和受管子画面初始化，不能在 `whenReady()` 后再配置。该函数保留查询参数及已有 fragment 参数，写入 `html-video-mode`，沙箱模式额外写入 `html-video-host-origin`。
+
+```js
+import { connectPlayer, playerUrl } from 'html-video-base/host';
+
+const mode = 'sandbox';
+iframe.setAttribute('sandbox', 'allow-scripts');
+iframe.src = playerUrl(courseUrl, { mode });
+const connection = connectPlayer(iframe, { mode, container: playerContainer });
+const player = await connection.whenReady();
+```
+
+普通模式可显式使用 `mode: 'standard'`，也可继续原有 `connectPlayer(iframe)`。沙箱模式必须使用支持该声明的新版课程运行时。对静态导出包，更新底座并重新导出；仅升级宿主 SDK 不会替换 ZIP 内的旧脚本。服务端也可在引擎之前注入 `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://learning.example' }`，其优先级高于 URL 参数。这个声明只配置通信策略，不会设置浏览器 sandbox 权限。
+
+课程运行时要求声明与真实来源匹配，宿主与课程的模式必须一致；无效模式、环境不匹配或不允许的宿主均拒绝连接。请勿通过修改已加载页面的 fragment 切换模式，应销毁旧连接并按新声明重新加载课程。沙箱子页面由 `V.iframeSource` 传递启动策略，课件作者无需逐个重复声明；直接读取 `contentWindow` 上的 DOM 或业务对象仍须迁移到消息接口。
+
+每次导航和重新连接都会关闭旧端口、取消待处理调用，旧初始化结果不会覆盖新连接。沙箱模式的浏览器隔离由宿主 iframe 属性和服务端 CSP 共同负责；服务器应同时限制包资源与子框架范围，并处理嵌套页面的 `frame-ancestors` 策略。
+
 远端能力与本地同名。远端命令返回 Promise，可以 `await`，快照和订阅在宿主本地同步读取。全屏命令在父页面的用户点击回调内调用。音频受浏览器播放策略约束，`audio.blocked` 表示需要用户激活课程的声音。
 
 ## 能力清单

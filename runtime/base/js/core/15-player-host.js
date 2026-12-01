@@ -2,7 +2,8 @@
 (function (V) {
   if (typeof window === 'undefined' || !window.parent || window.parent === window) return;
   const protocol = 'html-video-player-v1';
-  let current = null, parentOrigin = null;
+  let current = null, parentOrigin = null, generation = 0;
+  const embedding = V._rt.embedding;
 
   function allowed(origin) {
     if (origin === 'null') return false;
@@ -86,17 +87,33 @@
     port.onmessage = receive;
     port.onmessageerror = close;
     port.addEventListener('close', close);
-    port.postMessage({ type: 'ready', methods, snapshots });
+    port.postMessage({ type: 'ready', mode: embedding.mode, methods, snapshots });
     return { close, port };
+  }
+
+  function validateHandshake(event) {
+    embedding.validate();
+    const mode = event.data.mode ?? 'standard';
+    if (mode !== embedding.mode) throw new DOMException('Host embedding mode does not match startup policy', 'SecurityError');
+    if (mode === 'sandbox') {
+      if (event.origin !== embedding.hostOrigin) throw new DOMException('Host origin does not match startup policy', 'SecurityError');
+    } else if (event.origin === 'null') {
+      throw new DOMException('Opaque hosts require explicit sandbox mode', 'SecurityError');
+    }
+    return mode;
   }
 
   async function accept(event) {
     const port = event.ports[0];
     if (event.source !== window.parent || event.data?.protocol !== protocol || !port) return;
+    let attempt;
     try {
-      // 等课程脚本及首帧就绪后再读取允许的宿主列表，页面刚开始加载也能握手。
+      const mode = validateHandshake(event);
+      attempt = ++generation;
+      // Policy is already available before ready; only course hostOrigins needs course startup.
       const player = await V.whenPlayerReady();
-      if (!allowed(event.origin)) throw new DOMException('Host origin is not allowed', 'SecurityError');
+      if (attempt !== generation) { port.close(); return; }
+      if (mode === 'standard' && !allowed(event.origin)) throw new DOMException('Host origin is not allowed', 'SecurityError');
       if (current) {
         current.port.postMessage({ type: 'closed' });
         current.close();
@@ -104,16 +121,17 @@
       parentOrigin = event.origin;
       current = serve(player, port);
     } catch (error) {
-      port.postMessage({ type: 'error', error: errorData(error) });
+      if (attempt === undefined || attempt === generation) port.postMessage({ type: 'error', error: errorData(error) });
       port.close();
     }
   }
 
   window.addEventListener('message', accept);
   window.addEventListener('pageshow', event => {
-    if (event.persisted && parentOrigin) window.parent.postMessage({ protocol, type: 'available' }, parentOrigin);
+    if (event.persisted && parentOrigin) window.parent.postMessage({ protocol, type: 'available', mode: embedding.mode }, parentOrigin === 'null' ? '*' : parentOrigin);
   });
   window.addEventListener('pagehide', () => {
+    generation++;
     if (!current) return;
     current.port.postMessage({ type: 'closed' });
     current.close();
