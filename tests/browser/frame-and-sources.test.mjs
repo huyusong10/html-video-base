@@ -343,7 +343,12 @@ update(t){managed.setState({color:t<0.5?'#00dd44':'#ff2255',delay:t<0.5?25:1});}
     fs.writeFileSync(path.join(videoDir, 'child.html'), `<!doctype html><body style="margin:0"><script src="../base/js/frame-client.js"></script><script>
 window.applied=0;
 window.initializationFailure=new URLSearchParams(location.search).get('failInit');
-addEventListener('message',event=>{if(event.data?.type==='prepare')window.lastRequest=event.data;});
+addEventListener('message',event=>{
+ if(event.data?.type==='prepare')window.lastRequest=event.data;
+ if(event.data?.type==='hello' && event.ports[0]) {
+  event.ports[0].addEventListener('message',event=>{if(event.data?.type==='prepare')window.lastRequest=event.data;});
+ }
+});
 window.client=VFrameClient.connect({initialize(){
  if(window.initializationFailure==='null')throw null;
  if(window.initializationFailure==='text')throw 'text';

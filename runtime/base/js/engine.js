@@ -860,6 +860,69 @@
   };
 })(globalThis.V = globalThis.V || {});
 
+/* Host-declared embedding policy, available before player/source initialization. */
+(function (root) {
+  const V = root.V = root.V || {};
+  const runtime = V._rt = V._rt || {};
+  const MODES = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
+  const modeParameter = 'html-video-mode';
+  const hostParameter = 'html-video-host-origin';
+
+  function exactOrigin(value, opaqueAllowed) {
+    if (opaqueAllowed && value === 'null') return value;
+    if (typeof value !== 'string') throw new TypeError('An exact host origin is required');
+    const url = new URL(value);
+    if (!['https:', 'http:'].includes(url.protocol) || url.origin !== value) {
+      throw new TypeError('An exact HTTP(S) host origin is required');
+    }
+    return value;
+  }
+
+  function declaration() {
+    const preset = root.__htmlVideoHostConfig;
+    const hash = root.location?.hash || '';
+    const parameters = typeof URLSearchParams === 'undefined' ? null : new URLSearchParams(hash.slice(1));
+    const declared = preset !== undefined;
+    if (declared && (!preset || typeof preset !== 'object')) throw new TypeError('Invalid host configuration');
+    if (declared) return { mode: preset.mode, hostOrigin: preset.hostOrigin };
+    return { mode: parameters?.get(modeParameter), hostOrigin: parameters?.get(hostParameter) };
+  }
+
+  function readPolicy() {
+    const configured = declaration();
+    const mode = configured.mode ?? MODES.STANDARD;
+    if (!Object.values(MODES).includes(mode)) throw new TypeError('Unknown player embedding mode');
+    const host = configured.hostOrigin;
+    const hostOrigin = host == null ? null : exactOrigin(host, mode === MODES.SANDBOX);
+    if (mode === MODES.SANDBOX && hostOrigin === null) throw new TypeError('Sandbox mode requires a declared host origin');
+    return { mode, hostOrigin };
+  }
+
+  const policy = readPolicy();
+
+  function validate() {
+    if (policy.mode === MODES.SANDBOX && root.origin !== 'null') {
+      throw new DOMException('Sandbox mode requires an opaque document origin', 'SecurityError');
+    }
+    const http = root.location && ['https:', 'http:'].includes(root.location.protocol);
+    if (policy.mode === MODES.STANDARD && http && root.origin === 'null') {
+      throw new DOMException('Opaque documents require explicit sandbox mode', 'SecurityError');
+    }
+  }
+
+  function childUrl(url) {
+    if (policy.mode !== MODES.SANDBOX) return url;
+    validate();
+    const parameters = new URLSearchParams(url.hash.slice(1));
+    parameters.set(modeParameter, MODES.SANDBOX);
+    parameters.set(hostParameter, 'null');
+    url.hash = parameters.toString();
+    return url;
+  }
+
+  runtime.embedding = Object.freeze({ ...policy, modes: MODES, validate, childUrl });
+})(globalThis);
+
 /* core/02-math.js · 纯函数插值、缓动与时间窗口数学原语 */
 (function (V) {
   const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
@@ -4512,7 +4575,7 @@
       if (V.environment.isRecord) url.searchParams.set('record', '1');
       else if (V.environment.pptMode) url.searchParams.set('ppt', '1');
     }
-    return url;
+    return V._rt.embedding?.childUrl(url) || url;
   }
 
   function isLocalFileOrigin(origin) {
@@ -4520,6 +4583,11 @@
   }
 
   function resolveIframeMessaging(definition, url) {
+    const embedding = V._rt.embedding;
+    embedding?.validate();
+    if (embedding?.mode === 'sandbox') {
+      return { isSandbox: true, targetOrigin: '*', acceptOrigin: 'null' };
+    }
     if (!definition.origin && typeof location !== 'undefined'
         && location.protocol === 'file:' && url.protocol === 'file:') {
       return { isLocalFile: true, targetOrigin: '*', acceptOrigin: 'null' };
@@ -4531,17 +4599,70 @@
     return { isLocalFile: false, targetOrigin: origin, acceptOrigin: origin };
   }
 
+  function sourceSession(sandbox) {
+    if (globalThis.crypto?.getRandomValues) {
+      return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    if (sandbox) throw new Error('Sandbox source connections require secure random values');
+    return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  }
+
+  function iframeTransport(frame, messaging, receive, disconnected) {
+    let port = null, kind = 'pending';
+
+    function close() {
+      const previous = port;
+      port = null;
+      if (previous) { previous.onmessage = null; previous.onmessageerror = null; previous.close(); }
+    }
+
+    return {
+      start(packet) {
+        close();
+        kind = 'pending';
+        const channel = new MessageChannel();
+        const local = channel.port1;
+        port = local;
+        local.onmessage = event => {
+          if (port !== local || kind === 'legacy') return;
+          if (receive(event.data)) kind = 'port';
+        };
+        local.onmessageerror = () => { if (port === local) disconnected(new Error('Unreadable iframe source message')); };
+        local.addEventListener('close', () => { if (port === local) disconnected(new Error('Iframe source disconnected')); });
+        frame.contentWindow?.postMessage(packet, messaging.targetOrigin, [channel.port2]);
+      },
+      send(packet) {
+        if (kind !== 'legacy') port?.postMessage(packet);
+        if (kind === 'legacy' || (kind === 'pending' && !messaging.isSandbox)) {
+          frame.contentWindow?.postMessage(packet, messaging.targetOrigin);
+        }
+      },
+      receive(event) {
+        if (messaging.isSandbox || kind === 'port') return;
+        const originOk = messaging.isLocalFile ? isLocalFileOrigin(event.origin) : event.origin === messaging.acceptOrigin;
+        if (event.source !== frame.contentWindow || !originOk) return;
+        if (receive(event.data)) { kind = 'legacy'; close(); }
+      },
+      close,
+    };
+  }
+
   function createIframeConnection(definition, signal, reload = false) {
     const frame = iframeElement(definition);
     const url = iframeUrl(definition, frame);
     const messaging = resolveIframeMessaging(definition, url);
-    const session = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+    const session = sourceSession(messaging.isSandbox);
     const pending = new Map();
     let sequence = 0, closed = false, completed = false, receivedHello = false, closedError;
 
+    const transport = iframeTransport(frame, messaging, receive, dispose);
+
+    function packet(type, requestId, payload = {}) {
+      return { protocol: PROTOCOL, sourceId: definition.id, session, type, requestId, ...payload };
+    }
+
     function send(type, requestId, payload = {}) {
-      frame.contentWindow?.postMessage({ protocol: PROTOCOL, sourceId: definition.id, session,
-        type, requestId, ...payload }, messaging.targetOrigin);
+      transport.send(packet(type, requestId, payload));
     }
 
     function request(type, payload, requestSignal) {
@@ -4558,25 +4679,23 @@
       });
     }
 
-    function receive(event) {
-      const data = event.data;
-      const originOk = messaging.isLocalFile ? isLocalFileOrigin(event.origin) : event.origin === messaging.acceptOrigin;
-      if (event.source !== frame.contentWindow || !originOk) return;
-      if (data?.protocol !== PROTOCOL || data.sourceId !== definition.id || data.session !== session) return;
-      if (data.requestId === 0) receivedHello = true;
+    function receive(data) {
+      if (data?.protocol !== PROTOCOL || data.sourceId !== definition.id || data.session !== session) return false;
       const entry = pending.get(data.requestId);
-      if (!entry) return;
+      if (!entry) return false;
+      if (data.requestId === 0) receivedHello = true;
       pending.delete(data.requestId);
       entry.cleanup();
       if (data.type === 'error') entry.reject(new Error(data.message || 'External frame failed'));
       else if (data.type === 'ready' || data.type === 'complete') entry.resolve(data.frameId);
       else entry.reject(new Error(`Unexpected iframe response: ${data.type}`));
+      return true;
     }
 
     function hello() {
       if (closed) return;
       if (completed) { dispose(new Error('External iframe reloaded; recreate the source')); return; }
-      send('hello', 0, { mode: V.environment.mode });
+      transport.start(packet('hello', 0, { mode: V.environment.mode, embeddingMode: V._rt.embedding?.mode || 'standard' }));
     }
 
     function dispose(error = aborted()) {
@@ -4584,7 +4703,8 @@
       send('dispose', 0);
       closed = true;
       closedError = error;
-      window.removeEventListener('message', receive);
+      window.removeEventListener('message', transport.receive);
+      transport.close();
       frame.removeEventListener('load', hello);
       signal.removeEventListener('abort', stop);
       for (const entry of pending.values()) { entry.cleanup(); entry.reject(error); }
@@ -4592,7 +4712,7 @@
     }
 
     const stop = () => dispose();
-    window.addEventListener('message', receive);
+    window.addEventListener('message', transport.receive);
     frame.addEventListener('load', hello);
     signal.addEventListener('abort', stop, { once: true });
     const ready = new Promise((resolve, reject) => {
