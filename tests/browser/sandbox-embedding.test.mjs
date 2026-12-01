@@ -92,7 +92,7 @@ async function checkMode(browser, origin, mode, legacy = false) {
       assert.equal(await child.evaluate(() => windowRequests), 0);
       assert.ok(await child.evaluate(() => portRequests > 0));
     }
-    assert.equal(await child.evaluate(() => V?._rt.embedding.mode).catch(() => 'legacy'), legacy ? 'legacy' : mode);
+    if (!legacy) assert.equal(await child.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('html-video-mode') || 'standard'), mode);
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 }

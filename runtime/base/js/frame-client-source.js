@@ -1,5 +1,5 @@
 /* 可独立载入 iframe 的帧协议客户端；不依赖播放器或具体渲染器。 */
-(function (root) {
+function installFrameClient(root, embedding) {
   const PROTOCOL = 'html-video-source-v1';
 
   function aborted() { return new DOMException('Frame operation cancelled', 'AbortError'); }
@@ -15,7 +15,6 @@
   }
 
   function resolveClientMessaging(options) {
-    const embedding = root.V._rt.embedding;
     embedding.validate();
     if (embedding.mode === 'sandbox') {
       return { isSandbox: true, origin: embedding.hostOrigin, replyOrigin: '*' };
@@ -137,7 +136,7 @@
 
       function receiveHello(data, event) {
         const mode = data.embeddingMode ?? 'standard';
-        if (mode !== root.V._rt.embedding.mode) return;
+        if (mode !== embedding.mode) return;
         if (messaging.isSandbox && !event.ports?.[0]) return;
         initialize(data, event);
       }
@@ -164,4 +163,4 @@
       };
     },
   };
-})(globalThis);
+}

@@ -127,3 +127,30 @@ test('closing a source port aborts an active preparation and releases the client
     channel.port2.close();
   }
 });
+
+test('standalone frame client neither creates nor depends on the page V global', async () => {
+  const replies = [];
+  const parent = { postMessage: value => replies.push(value) };
+  let receive;
+  const original = { unrelated: true };
+  const scope = context({
+    V: original, parent,
+    addEventListener(type, callback) { receive = callback; },
+    removeEventListener() {},
+  });
+  vm.runInNewContext(client, scope);
+  assert.equal(scope.V, original);
+  assert.equal(scope.V._rt, undefined);
+  scope.V = { replacement: true };
+  const connection = scope.VFrameClient.connect({ origin: 'https://host.test', prepare() {} });
+  receive({ source: parent, origin: 'https://host.test', data: { protocol: 'html-video-source-v1', sourceId: 'child', session: 'legacy', type: 'hello' } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(connection.ready, true);
+  assert.equal(replies.at(-1).type, 'ready');
+  await connection.dispose();
+
+  const independent = context({ addEventListener() {}, removeEventListener() {} });
+  vm.runInNewContext(client, independent);
+  assert.equal(independent.V, undefined);
+});
