@@ -50,10 +50,32 @@
     });
   }
 
+  function resolveChapterPptFrames(sc, si) {
+    const chaps = (V.getChapters ? V.getChapters() : []).filter(c => c.sceneIndex === si && !c.pptSkip);
+    if (!chaps.length) return null;
+    const maxLt = Math.max(0.06, sc.duration - 0.05);
+    return chaps.map(ch => {
+      const endLt = ch.lt + Math.max(0.1, ch.duration);
+      const rawLt = typeof ch.pptAt === 'number' ? ch.pptAt : endLt - 0.12;
+      const lt = clamp(rawLt, ch.lt + 0.02, maxLt);
+      return {
+        lt,
+        chapterIndex: ch.index,
+        cueStart: sc.start + ch.lt,
+        cueEnd: sc.start + endLt,
+        text: joinKeptCues(sc.cues, ch.lt - 0.05, endLt),
+      };
+    });
+  }
+
   function resolveScenePages(sc, si) {
     if (sc && (sc.pptFrames !== undefined || sc.pptSteps !== undefined)) {
       const custom = resolveCustomFrames(sc, si);
       if (custom) return custom;
+    }
+    if (sc && sc.chapters) {
+      const chapPages = resolveChapterPptFrames(sc, si);
+      if (chapPages) return chapPages;
     }
     return resolveSceneSettledStep(sc);
   }
@@ -64,10 +86,12 @@
       if (!sc || sc.pptSkip) return;
       const steps = resolveScenePages(sc, si);
       steps.forEach((st, idx) => {
+        const ch = st.chapterIndex != null ? { index: st.chapterIndex } : (V.chapterAt ? V.chapterAt(sc.start + st.lt) : null);
         pages.push({
           index: pages.length,
           pageNo: pages.length + 1,
           sceneIndex: si,
+          chapterIndex: ch ? ch.index : si,
           stepInScene: idx,
           sceneSteps: steps.length,
           lt: st.lt,
@@ -99,9 +123,9 @@
     return false;
   }
 
-  V._createPptRuntime = function (deps) {
+  V._rt.factories.createPptRuntime = function (deps) {
     const {
-      params, renderAt, uiText, makeCtrlIcon, switchMode,
+      params, renderAt, uiText, makeCtrlIcon, switchMode, stageInput, selectChapter,
       renderCustomControls, setOpenMenu, toggleOsFull, fallbackWebFull, exitWebFullIfActive, bindMenuAutoClose,
     } = deps;
 
@@ -177,10 +201,12 @@
         refs.pageNum.textContent = `${pageIdx + 1} / ${pages.length}`;
         refs.pageNum.setAttribute('aria-label', uiText('pptPageBadge', { cur: pageIdx + 1, total: pages.length }));
       }
-      const sc = V.scenes[p.sceneIndex];
-      if (refs.chapLabel && sc) refs.chapLabel.textContent = `${String(p.sceneIndex + 1).padStart(2, '0')} ${sc.title}`;
-      refs.chapItems.forEach(({ item, sceneIndex }) => toggle(item, 'on', sceneIndex === p.sceneIndex));
-      V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
+      const chaps = V.getChapters ? V.getChapters() : [];
+      const curCi = p.chapterIndex != null ? p.chapterIndex : p.sceneIndex;
+      const ch = chaps[curCi] || V.scenes[p.sceneIndex];
+      if (refs.chapLabel && ch) refs.chapLabel.textContent = `${String(curCi + 1).padStart(2, '0')} ${ch.title}`;
+      refs.chapItems.forEach(({ item, chapterIndex }) => toggle(item, 'on', chapterIndex === curCi));
+      if (barEl) V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
     }
 
     function goToPage(targetIdx, opts = {}) {
@@ -206,12 +232,13 @@
     function jumpSceneDelta(delta) {
       const p = pages[pageIdx];
       if (!p) return;
-      const scenes = V.scenes || [];
-      let nextSi = p.sceneIndex + delta;
-      while (nextSi >= 0 && nextSi < scenes.length) {
-        const idx = pages.findIndex(item => item.sceneIndex === nextSi);
+      const chaps = V.getChapters ? V.getChapters() : [];
+      const curCi = p.chapterIndex != null ? p.chapterIndex : p.sceneIndex;
+      let nextCi = curCi + delta;
+      while (nextCi >= 0 && nextCi < chaps.length) {
+        const idx = pages.findIndex(item => (item.chapterIndex != null ? item.chapterIndex === nextCi : item.sceneIndex === nextCi));
         if (idx >= 0) { goToPage(idx); return; }
-        nextSi += delta;
+        nextCi += delta;
       }
     }
 
@@ -226,15 +253,16 @@
       if (!list || !trig) return;
       list.innerHTML = '';
       refs.chapItems = [];
-      (V.scenes || []).forEach((sc, si) => {
-        if (!sc || sc.pptSkip) return;
-        const firstIdx = pages.findIndex(p => p.sceneIndex === si);
+      const chaps = V.getChapters ? V.getChapters() : [];
+      chaps.forEach((ch, ci) => {
+        if (!ch || ch.pptSkip) return;
+        const firstIdx = pages.findIndex(p => (p.chapterIndex != null ? p.chapterIndex === ci : p.sceneIndex === ch.sceneIndex));
         if (firstIdx < 0) return;
         const pageTag = uiText('pptChapPage', { p: firstIdx + 1 });
-        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(si + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, pageTag));
-        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); goToPage(firstIdx); };
+        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(ci + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, ch.title), h('small', null, pageTag));
+        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); selectChapter(ci); };
         list.appendChild(item);
-        refs.chapItems.push({ item, sceneIndex: si });
+        refs.chapItems.push({ item, chapterIndex: ci, sceneIndex: ch.sceneIndex });
       });
       trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
     }
@@ -264,6 +292,10 @@
         nav,
         h('div', { class: 'ppt-spacer' }),
         ...renderCustomControls('right', uiCfg),
+        h('div', { class: 'lang-wrap', hidden: true },
+          h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn lang-trigger', 'data-act': 'lang', 'aria-expanded': 'false' },
+            makeCtrlIcon(uiCfg.icons.lang)),
+          h('div', { class: 'lang-menu' })),
         h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'to-video', title: toVideoLabel, 'aria-label': toVideoLabel }, makeCtrlIcon(uiCfg.icons.videoMode)),
         webBtn,
         h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'full', title: fullLabel, 'aria-label': fullLabel }, makeCtrlIcon(uiCfg.icons.fullEnter)));
@@ -344,14 +376,10 @@
       if (refs.prev) refs.prev.onclick = e => { e.stopPropagation(); stepBy(-1); };
       if (refs.next) refs.next.onclick = e => { e.stopPropagation(); stepBy(1); };
       if (refs.toVideo && switchMode) {
-        refs.toVideo.onclick = e => {
-          e.stopPropagation();
-          const cur = pages[pageIdx];
-          switchMode(false, cur ? cur.sceneIndex : 0);
-        };
+        refs.toVideo.onclick = e => { e.stopPropagation(); switchMode(); };
       }
       const vp = document.getElementById('viewport');
-      if (vp) {
+      if (vp && stageInput('pptWheel')) {
         vp.addEventListener('wheel', e => {
           if (e.defaultPrevented) return;
           if (Math.abs(e.deltaY) < 8 || shouldAllowNativeWheel(e.target, vp, e.deltaY)) return;
@@ -362,11 +390,12 @@
           stepBy(e.deltaY > 0 ? 1 : -1);
         }, { passive: false });
       }
-      document.addEventListener('keydown', e => handlePptKeyDown(bar, e));
+      if (stageInput('shortcuts')) document.addEventListener('keydown', e => handlePptKeyDown(bar, e));
     }
 
     function init(bar) {
       barEl = bar;
+      if (!bar) { bindInputs(null); return; }
       refs.prev = bar.querySelector('[data-ppt-act="prev"]');
       refs.next = bar.querySelector('[data-ppt-act="next"]');
       refs.pageNum = bar.querySelector('.ppt-page-num');

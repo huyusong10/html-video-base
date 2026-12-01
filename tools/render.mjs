@@ -8,57 +8,58 @@ import { spawn } from 'node:child_process';
 import { parse } from 'acorn';
 import {
   ROOT, VIDEOS_DIR, listVideoIds, loadVideoSandbox, resolveBaseFile,
-  loadChromium, findBrowserExecutable, resolveFfmpeg, getSandboxCfg,
-  isBgmDisabledCfg, extractRawBgmSrc, localizeMediaRel, normalizeCliArgs, getSceneCacheSnapshot, isMainModule,
+  resolveFfmpeg, getSandboxCfg,
+  isBgmDisabledCfg, extractRawBgmSrc, localizeMediaRel, getSceneCacheSnapshot, isMainModule,
 } from './lib/paths.mjs';
+import { resolveRawBgmVol } from './lib/media-config.mjs';
+import { launchChromium } from './lib/browser.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 import { startEphemeralVideoServer } from './lib/http-static.mjs';
 import { resolveEncoderProfile, resolveRenderScale } from './lib/render-profile.mjs';
 
-const OPT_HANDLERS = {
-  '--workers': (o, v) => { o.workers = Math.max(1, parseInt(v, 10) || 1); },
-  '--scene': (o, v) => { o.scene = v.trim() ? Number(v) : NaN; },
-  '--range': (o, v) => { o.range = v; },
-  '--fps': (o, v) => { o.fps = Number(v); },
-  '--lang': (o, v) => { o.lang = v; },
-  '--scale': (o, v) => { o.scale = v; },
-  '--res': (o, v) => { o.res = v; },
-  '--encoder': (o, v) => { o.encoder = v; },
-  '--codec': (o, v) => { o.encoder = v; },
-  '--quality': (o, v) => { o.quality = v; },
-  '--crf': (o, v) => { o.quality = v; },
-  '--preset': (o, v) => { o.preset = v; },
+const RENDER_CLI_SPEC = {
+  workers: { type: 'string' },
+  scene: { type: 'string' },
+  range: { type: 'string' },
+  fps: { type: 'string' },
+  lang: { type: 'string' },
+  scale: { type: 'string' },
+  res: { type: 'string' },
+  encoder: { type: 'string' },
+  codec: { type: 'string' },
+  quality: { type: 'string' },
+  crf: { type: 'string' },
+  preset: { type: 'string' },
+  'no-cache': { type: 'boolean' },
+  'no-frame-reuse': { type: 'boolean' },
+  'no-bgm': { type: 'boolean' },
 };
 
-const BOOLEAN_FLAGS = {
-  '--no-cache': 'noCache',
-  '--no-frame-reuse': 'noFrameReuse',
-  '--no-bgm': 'noBgm',
-};
-
-function parseRenderArgs(rawArgv) {
-  const argv = normalizeCliArgs(rawArgv);
-  const opts = {
-    workers: null, scene: null, range: null, fps: null, lang: '',
-    scale: null, res: null, encoder: null, quality: null, preset: null,
-    noCache: false, noFrameReuse: false, noBgm: false,
-  };
-  const pos = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (BOOLEAN_FLAGS[a]) { opts[BOOLEAN_FLAGS[a]] = true; continue; }
-    if (OPT_HANDLERS[a] && i + 1 < argv.length) { OPT_HANDLERS[a](opts, argv[++i]); continue; }
-    if (!a.startsWith('--')) pos.push(a);
-  }
-  return { opts, pos };
+function parseSceneArg(raw) {
+  if (raw == null) return null;
+  return raw.trim() ? Number(raw) : NaN;
 }
 
-function resolveRawBgmVol(cfg) {
-  const b = cfg && cfg.bgm;
-  if (b && typeof b === 'object' && b.volume !== undefined) {
-    const v = Number(b.volume);
-    return Number.isFinite(v) ? Math.max(0, v) : 0.18;
-  }
-  return cfg && cfg.bgmSrc ? 1 : 0.18;
+function parseRenderArgs(rawArgv) {
+  const { values, positionals } = parseCliFlags(rawArgv, RENDER_CLI_SPEC);
+  return {
+    opts: {
+      workers: values.workers != null ? Math.max(1, parseInt(values.workers, 10) || 1) : null,
+      scene: parseSceneArg(values.scene),
+      range: values.range || null,
+      fps: values.fps != null ? Number(values.fps) : null,
+      lang: values.lang || '',
+      scale: values.scale || null,
+      res: values.res || null,
+      encoder: values.encoder || values.codec || null,
+      quality: values.quality || values.crf || null,
+      preset: values.preset || null,
+      noCache: Boolean(values['no-cache']),
+      noFrameReuse: Boolean(values['no-frame-reuse']),
+      noBgm: Boolean(values['no-bgm']),
+    },
+    pos: positionals,
+  };
 }
 
 function findRawBgmPath(videoDir, cfg, lang) {
@@ -454,7 +455,7 @@ function computeSceneSegmentDigest(V, sharedHash, sourceInfo, scenes, si, f0, f1
 }
 
 function computeHudSignature(V, cfg, scenes) {
-  const hudEnabled = !(cfg && (cfg.hud === false || (cfg.ui && cfg.ui.hud === false)));
+  const hudEnabled = Boolean(cfg && (cfg.ui?.hud !== undefined ? cfg.ui.hud : cfg.hud));
   if (!hudEnabled) return '';
   const durNorm = Math.max(0.001, V.duration || 1);
   return `${Math.round(durNorm * 1000)}:${scenes.slice(1).map(s => Math.round((s.start / durNorm) * 10000)).join(',')}`;
@@ -563,7 +564,9 @@ export function installFrameReuseProbe() {
     shadowHosts.add(this);
     return root;
   };
-  let styleState = [];
+  let styleState = '';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SVG_ANIM_TAGS = new Set(['animate', 'animateTransform', 'animateMotion', 'set']);
   const usesAnimationClock = rule => {
     if (rule.style) {
       const delay = rule.style.getPropertyValue('animation-delay');
@@ -579,7 +582,7 @@ export function installFrameReuseProbe() {
     if (seen.has(sheet)) return true;
     seen.add(sheet);
     try {
-      parts.push([sheet.href, sheet.disabled, sheet.media.mediaText]);
+      parts.push(sheet.href || '', sheet.disabled ? '1' : '0', sheet.media.mediaText || '');
       for (const rule of sheet.cssRules) {
         const text = rule.cssText;
         // 活动动画不会复用；单独的 animation-delay 不影响静态画面。
@@ -590,42 +593,74 @@ export function installFrameReuseProbe() {
     } catch { return false; }
     return true;
   };
+  // 业务或测试可能直接通过 CSSOM 修改 rule.style 或 sheet.disabled（不触发 DOM MutationObserver），因此每帧读取实时样式表状态。
   const readStyleState = () => {
     const parts = [], seen = new Set();
     const sheets = [...document.styleSheets, ...(document.adoptedStyleSheets || [])];
     for (const sheet of sheets) {
       if (!collectStyleState(sheet, seen, parts)) return false;
     }
-    styleState = parts;
+    styleState = parts.join('\0');
     return true;
   };
   const usesInlineClock = el => /\bvar\([^)]*--(?:tg|anim-t)(?![\w-])|\\/i.test(el.style?.cssText || '');
   const hasUntrackedElementState = el => shadowHosts.has(el) || el.shadowRoot || el.localName.includes('-') || usesInlineClock(el);
-  const hasExternalPixels = stage => Boolean(stage.querySelector('iframe,canvas:not(#gl),svg animate,svg animateTransform,svg animateMotion,svg set') || (window.V._frameRuntime && window.V._frameRuntime.hasActive()));
-  const canDedupeStage = stage => {
-    if (!stage) return false;
+  const hasExternalUseTarget = (el, stage) => {
+    try {
+      const ref = new URL(el.href?.baseVal || '', document.baseURI);
+      if (ref.href.split('#')[0] !== location.href.split('#')[0]) return true;
+      return !stage.contains(document.getElementById(decodeURIComponent(ref.hash.slice(1))));
+    } catch { return true; }
+  };
+  const isDisqualifiedNode = (el, stage) => {
+    // 自定义元素还可能持有声明式封闭影子根，其内部状态无法通过 innerHTML 检查。
+    if (hasUntrackedElementState(el)) return true;
+    const tag = el.localName;
+    // Canvas 像素和 SVG 原生动画的当前状态不会反映在 HTML 中。
+    if (tag === 'iframe' || (tag === 'canvas' && el.id !== 'gl')) return true;
+    if (SVG_ANIM_TAGS.has(tag) && (el.namespaceURI === SVG_NS || el.closest('svg'))) return true;
+    // use 可绘制舞台外的 SVG 定义，这些内容不在舞台签名中。
+    return tag === 'use' && hasExternalUseTarget(el, stage);
+  };
+  const isFormControl = tag => tag === 'input' || tag === 'textarea' || tag === 'select';
+  const snapshotFormControl = el => [
+    el.value, el.checked, el.indeterminate, el.validity.valid,
+    el.selectionStart, el.selectionEnd, el.selectionDirection,
+    el.options ? Array.from(el.options, opt => opt.selected) : null,
+  ];
+  const scanStageNodes = stage => {
+    if (hasUntrackedElementState(document.documentElement) || hasUntrackedElementState(document.body)) return null;
+    const forms = [], scrolls = [];
+    const visit = (el, index) => {
+      if (isDisqualifiedNode(el, stage)) return false;
+      if (index > 0 && isFormControl(el.localName)) forms.push(snapshotFormControl(el));
+      if (el.scrollTop || el.scrollLeft) scrolls.push([index, el.scrollTop, el.scrollLeft]);
+      return true;
+    };
+    if (!visit(stage, 0)) return null;
+    const all = stage.getElementsByTagName('*');
+    for (let i = 0; i < all.length; i++) {
+      if (!visit(all[i], i + 1)) return null;
+    }
+    return { forms, scrolls };
+  };
+  const isRuntimeDedupeBlocked = stage => {
     // 原生顶层元素的层叠顺序无法从舞台 HTML 读取，打开期间完整截帧。
-    if (document.querySelector(`${modalSelector},${popoverSelector}`)) return false;
+    if (document.querySelector(`${modalSelector},${popoverSelector}`)) return true;
     const V = window.V;
     const glEl = document.getElementById('gl');
-    if (V.gl && V.gl.ready && glEl && !glEl.classList.contains('is-off')) return false;
-    if (V._videoClips && V._videoClips.size > 0) return false;
-    // Canvas 像素和 SVG 原生动画的当前状态不会反映在 HTML 中。
-    if (hasExternalPixels(stage)) return false;
-    // 自定义元素还可能持有声明式封闭影子根，其内部状态无法通过 innerHTML 检查。
-    if ([document.documentElement, document.body, stage, ...stage.querySelectorAll('*')].some(hasUntrackedElementState)) return false;
-    // use 可绘制舞台外的 SVG 定义，这些内容不在舞台签名中。
-    if ([...stage.querySelectorAll('use')].some(el => {
-      try {
-        const ref = new URL(el.href?.baseVal || '', document.baseURI);
-        if (ref.href.split('#')[0] !== location.href.split('#')[0]) return true;
-        return !stage.contains(document.getElementById(decodeURIComponent(ref.hash.slice(1))));
-      } catch { return true; }
-    })) return false;
-    if (stage.getAnimations && stage.getAnimations({ subtree: true }).length > 0) return false;
-    return readStyleState();
+    if (V.gl && V.gl.ready && glEl && !glEl.classList.contains('is-off')) return true;
+    if (V._videoClips && V._videoClips.size > 0) return true;
+    if (V._frameRuntime && V._frameRuntime.hasActive()) return true;
+    return Boolean(stage.getAnimations && stage.getAnimations({ subtree: true }).length > 0);
   };
-  const stageExtraState = stage => {
+  const canDedupeStage = stage => {
+    if (!stage || isRuntimeDedupeBlocked(stage)) return null;
+    const scanned = scanStageNodes(stage);
+    if (!scanned) return null;
+    return readStyleState() ? scanned : null;
+  };
+  const stageExtraState = (stage, scanned) => {
     const scope = [document.documentElement, document.body, stage].map(el => {
       const shell = el.cloneNode(false);
       if (el === stage) {
@@ -635,14 +670,6 @@ export function installFrameReuseProbe() {
       }
       return shell.outerHTML;
     });
-    const forms = Array.from(stage.querySelectorAll('input,textarea,select'), el => [
-      el.value, el.checked, el.indeterminate, el.validity.valid,
-      el.selectionStart, el.selectionEnd, el.selectionDirection,
-      el.options ? Array.from(el.options, opt => opt.selected) : null,
-    ]);
-    const scrolls = [stage, ...stage.querySelectorAll('*')]
-      .map((el, index) => [index, el.scrollTop, el.scrollLeft])
-      .filter(([, top, left]) => top || left);
     // 原生焦点和选区不会反映在 HTML 中，单独记录节点身份与范围。
     const selection = window.getSelection();
     const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, index) => {
@@ -654,7 +681,7 @@ export function installFrameReuseProbe() {
       selection ? [nativeNodeId(selection.anchorNode), selection.anchorOffset, nativeNodeId(selection.focusNode), selection.focusOffset] : null,
       ranges,
     ];
-    return JSON.stringify([styleState, scope, forms, scrolls, nativeState]);
+    return JSON.stringify([styleState, scope, scanned.forms, scanned.scrolls, nativeState]);
   };
   const readStageHtml = stage => {
     const hud = document.getElementById('hud');
@@ -669,8 +696,9 @@ export function installFrameReuseProbe() {
   window.__seekAndDedupe = async sec => {
     await window.V.seekToAsync(sec);
     const stage = document.getElementById('stage');
-    if (!canDedupeStage(stage)) { window.__prevStageSig = null; return false; }
-    const sig = `${stageExtraState(stage)}|${readStageHtml(stage)}`;
+    const scanned = canDedupeStage(stage);
+    if (!scanned) { window.__prevStageSig = null; return false; }
+    const sig = `${stageExtraState(stage, scanned)}|${readStageHtml(stage)}`;
     if (sig === window.__prevStageSig) return true;
     window.__prevStageSig = sig;
     return false;
@@ -773,12 +801,7 @@ async function renderMissingSegments({ misses, workerCount, cpuBudget, tmpDir, v
   let reusedFrames = 0;
 
   const { srv, port } = await startEphemeralVideoServer();
-  const chromium = await loadChromium(ROOT);
-  const browser = await chromium.launch({
-    executablePath: findBrowserExecutable(),
-    headless: true,
-    args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'],
-  });
+  const browser = await launchChromium(ROOT, { headless: true, webgl: true });
 
   const onFrame = reused => {
     doneFrames++;

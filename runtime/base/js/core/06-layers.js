@@ -35,7 +35,7 @@
     if (typeof raw === 'function') {
       const ctx = sc.ctx || (sc.ctx = V.makeCtx(sc, si));
       ctx.dur = sc.duration;
-      ctx.frame = V._frameRuntime.forScene(sc, si);
+      ctx.frame = V._rt.frameRuntime.forScene(sc, si);
       if (frameCtx) {
         const { clock, alive, idle, playing, ended, pointer } = frameCtx;
         Object.assign(ctx, { clock, alive, idle, playing, ended, pointer, sceneClock: clock - sc.start });
@@ -69,7 +69,7 @@
   function updateLayers(sc, idx, lt, now, speaking) {
     if (!V.layers.length) return;
     const energy = V.getSceneEnergy(sc, idx, lt);
-    const clock = V._clock === undefined ? now : V._clock;
+    const clock = V._rt.clock === undefined ? now : V._rt.clock;
     for (const layer of V.layers) {
       if (!layer || !layer._mounted || typeof layer.update !== 'function') continue;
       const f = computeLayerFrame(layer, sc, idx, lt);
@@ -79,7 +79,7 @@
         lt,
         clock,
         alive: clock,
-        playing: Boolean(V._isPlaying),
+        playing: Boolean(V._rt.isPlaying),
         pointer: V.pointer,
         scene: sc,
         sceneIndex: idx,
@@ -95,5 +95,5 @@
     }
   }
 
-  V._layersRuntime = { mountLayers, updateLayers, resolveLayerState };
+  V._rt.layersRuntime = { mountLayers, updateLayers, resolveLayerState };
 })(globalThis.V = globalThis.V || {});

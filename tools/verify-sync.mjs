@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ROOT, listVideoIds, loadVideoSandbox, resolveFfmpeg, probeSceneAnchors, getSandboxCfg, isBgmDisabledCfg, isBgmUnbakedCfg, extractRawBgmSrc, normalizeCliArgs, isMainModule } from './lib/paths.mjs';
+import { ROOT, listVideoIds, loadVideoSandbox, resolveFfmpeg, probeSceneAnchors, getSandboxCfg, isBgmDisabledCfg, isBgmUnbakedCfg, extractRawBgmSrc, isMainModule } from './lib/paths.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 import { writeSubtitleFiles } from './lib/subtitles.mjs';
 import { writeUtf8FileAtomic } from './lib/file-output.mjs';
 import { writePauseReport } from './lib/pause-report.mjs';
@@ -44,8 +45,20 @@ function computeSceneSubCuesGrid(scenes) {
   });
 }
 
-export function stampBakedLayout(videoId, lang = '') {
-  const { sandbox, videoDir, timingsPath, bgmRel } = loadVideoSandbox(ROOT, videoId, { ignoreBaked: true, requireTimings: true, lang });
+function stampSharedVoiceLocaleSubs(videoId, videoDir, V, projectRoot = ROOT) {
+  const cfg = getSandboxCfg(V);
+  if (!(cfg && (cfg.sharedVoice || cfg.voiceLang) && Array.isArray(cfg.locales))) return;
+  const baseLang = String(cfg.lang || 'zh-CN').toLowerCase();
+  for (const item of cfg.locales) {
+    const code = typeof item === 'string' ? item : item && item.code;
+    if (!code || code.toLowerCase() === baseLang) continue;
+    const { sandbox } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: false, requireTimings: false, lang: code });
+    writeSubtitleFiles(videoDir, sandbox.V, code);
+  }
+}
+
+export function stampBakedLayout(videoId, lang = '', projectRoot = ROOT) {
+  const { sandbox, videoDir, timingsPath, bgmRel } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: true, requireTimings: true, lang });
   const V = sandbox.V;
   if (!V.voice) V.voice = {};
   if (lang && !V.voice.lang) V.voice.lang = lang;
@@ -77,7 +90,8 @@ export function stampBakedLayout(videoId, lang = '') {
   ].join('\n');
   writeUtf8FileAtomic(timingsPath, out);
   writeSubtitleFiles(videoDir, V, lang);
-  console.log(`[${videoId}] Stamped bakedLayout & subtitles -> ${path.relative(ROOT, timingsPath)} (duration=${bakedLayout.duration}s)`);
+  if (!lang) stampSharedVoiceLocaleSubs(videoId, videoDir, V, projectRoot);
+  console.log(`[${videoId}] Stamped bakedLayout & subtitles -> ${path.relative(projectRoot, timingsPath)} (duration=${bakedLayout.duration}s)`);
 }
 
 function checkSingleLineTextAndWords(si, li, cue, dur, lSubs, lWords, speech, errors) {
@@ -105,8 +119,21 @@ function checkSingleLineTextAndWords(si, li, cue, dur, lSubs, lWords, speech, er
   }
 }
 
+function verifySceneLinesTimings(sc, si, sDurs, sSubs, sWords, speech, errors) {
+  let count = 0;
+  for (let li = 0; li < sc.cues.length; li++) {
+    count++;
+    const lSubs = (sSubs && sSubs[li]) || [];
+    const lWords = (sWords && sWords[li]) || [];
+    checkSingleLineTextAndWords(si, li, sc.cues[li], sDurs[li], lSubs, lWords, speech, errors);
+  }
+  return count;
+}
+
 function verifyScenesAndTimings(V, voice, errors) {
-  const durs = voice.durations || [], subs = resolveVoiceSubCuesGrid(voice), words = voice.words || [];
+  const durs = voice.durations || [], words = voice.words || [];
+  const sharedSecondary = Boolean(V.isSharedVoice && V.isSharedVoice() && V.isSecondaryLocale && V.isSecondaryLocale());
+  const subs = sharedSecondary ? computeSceneSubCuesGrid(V.scenes) : resolveVoiceSubCuesGrid(voice);
   if (V.scenes.length !== durs.length) {
     errors.push(`Scene count mismatch: scenes=${V.scenes.length}, timings.durations=${durs.length}`);
   }
@@ -117,12 +144,7 @@ function verifyScenesAndTimings(V, voice, errors) {
       errors.push(`Scene ${si} (${sc.title}) line count mismatch: scene=${sc.cues.length}, timings=${sDurs.length}`);
       continue;
     }
-    for (let li = 0; li < sc.cues.length; li++) {
-      totalLines++;
-      const lSubs = (subs[si] && subs[si][li]) || [];
-      const lWords = (words[si] && words[si][li]) || [];
-      checkSingleLineTextAndWords(si, li, sc.cues[li], sDurs[li], lSubs, lWords, V._speech, errors);
-    }
+    totalLines += verifySceneLinesTimings(sc, si, sDurs, subs[si], words[si], V._speech, errors);
   }
   return totalLines;
 }
@@ -264,15 +286,15 @@ export function verifySpokenTimings(V, errors) {
   return verifyScenesAndTimings(V, voice, errors);
 }
 
-export function verifyVideo(videoId, ffmpegBin, lang = '') {
+export function verifyVideo(videoId, ffmpegBin, lang = '', projectRoot = ROOT) {
   const errors = [];
-  const { sandbox: dynamicSb, videoDir, audioRel, bgmRel } = loadVideoSandbox(ROOT, videoId, { ignoreBaked: true, requireTimings: false, lang });
-  const { sandbox: runtimeSb } = loadVideoSandbox(ROOT, videoId, { ignoreBaked: false, requireTimings: false, lang });
+  const { sandbox: dynamicSb, videoDir, audioRel, bgmRel } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: true, requireTimings: false, lang });
+  const { sandbox: runtimeSb } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: false, requireTimings: false, lang });
   const V = dynamicSb.V;
   const cfg = getSandboxCfg(V);
   if (runtimeSb.V.config.pauseReport === true) {
-    const report = writePauseReport(ROOT, videoId, lang, runtimeSb.V);
-    console.log(`[${videoId}] Pause report -> ${path.relative(ROOT, report)}`);
+    const report = writePauseReport(projectRoot, videoId, lang, runtimeSb.V);
+    console.log(`[${videoId}] Pause report -> ${path.relative(projectRoot, report)}`);
   }
 
   for (const ae of probeSceneAnchors(dynamicSb)) errors.push(`Broken anchor: ${ae}`);
@@ -294,16 +316,18 @@ export function verifyVideo(videoId, ffmpegBin, lang = '') {
 }
 
 function parseVerifyCliArgs(rawInput) {
-  const rawArgs = normalizeCliArgs(rawInput);
-  const langIdx = rawArgs.indexOf('--lang');
-  const lang = langIdx >= 0 && rawArgs[langIdx + 1] ? rawArgs[langIdx + 1] : '';
-  const targets = rawArgs.filter((a, i) => !a.startsWith('--') && (langIdx < 0 || i !== langIdx + 1));
+  const { values, positionals } = parseCliFlags(rawInput, {
+    lang: { type: 'string' },
+    'stamp-baked': { type: 'boolean' },
+    visual: { type: 'boolean' },
+    strict: { type: 'boolean' },
+  });
   return {
-    stampFlag: rawArgs.includes('--stamp-baked'),
-    visualFlag: rawArgs.includes('--visual'),
-    strictFlag: rawArgs.includes('--strict'),
-    lang,
-    targetVideos: targets.length ? targets : listVideoIds(),
+    stampFlag: Boolean(values['stamp-baked']),
+    visualFlag: Boolean(values.visual),
+    strictFlag: Boolean(values.strict),
+    lang: values.lang || '',
+    targetVideos: positionals.length ? positionals : listVideoIds(),
   };
 }
 

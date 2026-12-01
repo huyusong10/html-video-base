@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HTML Video</title>
+  <style>
+    :root { color-scheme: dark; font: 1rem/1.45 system-ui,sans-serif; background: #10131a; color: #eef1f7; }
+    body { margin: 0; }
+    main { max-width: 80rem; margin: auto; }
+    main:fullscreen, main[data-html-video-expanded] { display: flex; flex-direction: column; max-width: none; background: #10131a; }
+    iframe { display: block; width: 100%; aspect-ratio: 16/9; border: 0; }
+    main:fullscreen iframe, main[data-html-video-expanded] iframe { flex: 1; min-height: 0; }
+    form, nav { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: .8rem; background: #1c2230; }
+    input, button, select { font: inherit; max-width: 100%; }
+    nav label { display: inline-flex; align-items: center; gap: .3em; }
+    input[type=range] { min-width: 4em; accent-color: #83adff; }
+    input[data-position] { flex: 1 1 12rem; direction: ltr; }
+    nav output { font-variant-numeric: tabular-nums; }
+    nav details { flex-basis: 100%; }
+    nav details > div { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; padding-block: .4rem; }
+    [hidden], :empty[role=status] { display: none !important; }
+    a { color: #acccff; }
+  </style>
+</head>
+<body>
+  <form id="choose" hidden><label><span></span> <input type="url" name="course" required></label><button>Open</button></form>
+  <main id="shell">
+    <iframe id="course" title="HTML Video" allow="autoplay; fullscreen" hidden></iframe>
+    <nav id="toolbar" hidden></nav>
+    <output id="status" role="status"></output>
+  </main>
+  <script type="module">
+    import { connectPlayer } from '../../runtime/base/js/player-host.mjs';
+    import { mountToolbar } from './toolbar.mjs';
+
+    const form = document.getElementById('choose');
+    const frame = document.getElementById('course');
+    const toolbar = document.getElementById('toolbar');
+    const status = document.getElementById('status');
+    const chinese = /^zh/i.test(navigator.language);
+    const traditional = /^zh-(TW|HK|MO|Hant)/i.test(navigator.language);
+    form.querySelector('span').textContent = chinese ? (traditional ? '課程網址' : '课程地址') : 'Course URL';
+    form.querySelector('button').textContent = chinese ? (traditional ? '開啟' : '打开') : 'Open';
+    const waiting = chinese ? (traditional ? '正在載入…' : '正在加载…') : 'Loading…';
+    const course = new URL(location.href).searchParams.get('course');
+    if (!course) form.hidden = false;
+    else {
+      const url = new URL(course, location.href);
+      if (!['http:', 'https:'].includes(url.protocol)) throw new TypeError('Expected an HTTP(S) course URL');
+      url.searchParams.set('controls', 'external');
+      frame.hidden = false;
+      frame.src = url.href;
+      status.textContent = waiting;
+      const connection = connectPlayer(frame, { container: document.getElementById('shell') });
+      let unmount = () => {};
+      connection.subscribe((player, error) => {
+        unmount();
+        unmount = () => {};
+        toolbar.hidden = !player;
+        if (player) {
+          status.textContent = '';
+          unmount = mountToolbar(toolbar, player, status);
+        } else status.textContent = error?.name === 'AbortError' ? waiting : (error?.message || waiting);
+      });
+      window.addEventListener('pagehide', event => { if (!event.persisted) connection.disconnect(); });
+    }
+  </script>
+</body>
+</html>

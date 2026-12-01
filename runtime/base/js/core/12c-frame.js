@@ -181,7 +181,7 @@
   };
 
   V.getFrameState = () => current;
-  V._frameRuntime = { begin, forScene, prepare, report,
+  V._rt.frameRuntime = { begin, forScene, prepare, report,
     prepareStartup() {
       return Promise.all(Array.from(sources.values(), source => source.prepareStartup?.()));
     },

@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { ROOT, loadChromium, findBrowserExecutable } from './lib/paths.mjs';
+import { ROOT } from './lib/paths.mjs';
+import { launchChromium } from './lib/browser.mjs';
 import { startVideoServer } from './server.mjs';
 import { readVideoMetadata } from './content.mjs';
 import { captureBatch } from './audit-capture.mjs';
@@ -118,9 +119,7 @@ export async function withAuditSession({ projectRoot = ROOT, headless = true } =
   const pages = new Set();
   let browser;
   try {
-    const chromium = await loadChromium(projectRoot);
-    browser = await chromium.launch({ executablePath: findBrowserExecutable(), headless,
-      args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'] });
+    browser = await launchChromium(projectRoot, { headless, webgl: true });
     return await callback({ origin: server.origin,
       async openPage(pathname = '/', options = {}) {
         const page = await browser.newPage(options);

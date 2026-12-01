@@ -15,6 +15,7 @@
 
   function localizeFallbackMedia(src, key = 'audioSrc') {
     if (!src) return null;
+    if (V.isSharedVoice && V.isSharedVoice()) return src;
     const lang = typeof V.getActiveLang === 'function' ? V.getActiveLang() : '';
     const isSec = V.isSecondaryLocale ? V.isSecondaryLocale(lang) : false;
     if (!isSec || hasExplicitLocaleMedia(lang, key)) return src;
@@ -145,7 +146,7 @@
     });
   }
 
-  V._createAudioRuntime = function (hooks) {
+  V._rt.factories.createAudioRuntime = function (hooks) {
     const { params, isRecord } = hooks;
     let audio = null, bgmAudio = null, playbackRate = 1, bgmLoop = true, bgmIsBaked = false, bgmDuckDepth = 0;
     let volume = 1, restoreVolume = 1, bgmBaseVolume = 1;
@@ -181,7 +182,7 @@
     }
 
     function syncTrackVolumes() {
-      V._masterVolume = volume;
+      V._rt.masterVolume = volume;
       if (audio) { try { audio.volume = volume; } catch {} }
       if (bgmAudio) { try { bgmAudio.volume = computeEffectiveBgmVol(); } catch {} }
     }
@@ -326,7 +327,7 @@
 
     function emitAndSync() {
       const allOff = isAllMuted();
-      V._allMuted = allOff;
+      V._rt.allMuted = allOff;
       const voiceActive = Boolean(audio || !bgmAudio) && !allOff && voiceOn;
       if (audio) audio.muted = allOff || !voiceOn;
       syncBgmPlaybackNow();
@@ -602,7 +603,7 @@
       if (params.has('volume')) volume = clampUnitVolume(params.get('volume'), volume);
       if (params.has('muted')) muted = params.get('muted') !== '0' && params.get('muted') !== 'false';
       if (volume >= 0.1) restoreVolume = volume;
-      V._masterVolume = volume;
+      V._rt.masterVolume = volume;
     }
 
     function disposeAudioEl(el) {
@@ -621,7 +622,7 @@
       bgmDuckDepth = bgmSpec ? bgmSpec.duck : 0;
       bgmAudio = bgmSpec ? createBgmAudio(bgmSpec) : null;
       syncTrackVolumes();
-      V._allMuted = isAllMuted();
+      V._rt.allMuted = isAllMuted();
     }
 
     function initTracks(cfg, uiCfg, savedPrefs) {
@@ -667,6 +668,9 @@
       return {
         hasAudio: Boolean(audio),
         hasBgm: Boolean(bgmAudio),
+        rawMuted: muted,
+        rawVoiceOn: voiceOn,
+        rawBgmOn: bgmOn,
         audioBlocked,
         volume,
         muted: allOff,
@@ -684,7 +688,7 @@
     return {
       initTracks, reloadTracks, startPlayback, pausePlayback, seekTracks, setRate,
       setVolume, setBgm, setVoice, setMuted, toggleVoiceFromMenu, toggleBgmFromMenu,
-      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock,
+      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock, unlockBlockedAudio,
       isAllMuted, resolveSoundBtnSpec, canUseMasterClock,
       tickMasterClock, syncWithWallClock: keepBgmInSync,
       hasBgm: () => Boolean(bgmAudio), hasError: () => audioFailed, retry, getState, waitForStartup,

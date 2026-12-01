@@ -305,7 +305,7 @@
       if (!el.isConnected || !meta || meta._lastLt === undefined) return;
       syncVideoClip(el, meta._lastLt, !el.paused);
     });
-    V._videoClips.add(el);
+    V._rt.videoClips.add(el);
     return el;
   }
 
@@ -321,8 +321,8 @@
     if (!el || !el._vclip) return;
     const meta = el._vclip;
     meta._lastLt = lt;
-    const usePlaying = playing === undefined ? Boolean(V._isPlaying) : Boolean(playing);
-    meta._syncedTick = V._renderTick || 0;
+    const usePlaying = playing === undefined ? Boolean(V._rt.isPlaying) : Boolean(playing);
+    meta._syncedTick = V._rt.renderTick || 0;
     const { target, endedClip } = resolveClipPlaybackTarget(el, meta, lt);
     meta.targetTime = target;
     if (typeof el.pause !== 'function') return;
@@ -330,7 +330,7 @@
   }
 
   function toggleBrowserVideoPlay(el, shouldPlay) {
-    if (shouldPlay && !V._isRecord) {
+    if (shouldPlay && !V._rt.isRecord) {
       if (!el.paused) return;
       const p = el.play();
       if (p && p.catch) p.catch(() => {});
@@ -341,12 +341,12 @@
 
   function syncBrowserVideoTime(el, meta, shouldPlay) {
     // 暂停与录制必须准确换帧；连续播放保留容差，避免反复打断解码。
-    const tol = shouldPlay && !V._isRecord ? 0.16 : 0.000001;
+    const tol = shouldPlay && !V._rt.isRecord ? 0.16 : 0.000001;
     const diff = Math.abs((el.currentTime || 0) - meta.targetTime);
     if (diff > tol && el.readyState >= 1) {
       try { el.currentTime = meta.targetTime; } catch {}
     }
-    el.playbackRate = meta.speed * (V._playbackRate || 1);
+    el.playbackRate = meta.speed * (V._rt.playbackRate || 1);
     toggleBrowserVideoPlay(el, shouldPlay);
   }
 

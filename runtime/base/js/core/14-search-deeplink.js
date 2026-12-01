@@ -15,17 +15,23 @@
   function buildSearchIndex() {
     if (cachedIndex) return cachedIndex;
     const entries = [];
+    const chaps = V.getChapters ? V.getChapters() : [];
+    chaps.forEach((ch, ci) => {
+      const title = ch.title || uiText('sceneFallbackTitle', { n: ci + 1 });
+      entries.push({ sceneIndex: ci, sceneTitle: title, text: title, norm: title.toLowerCase(), time: ch.start, isTitle: true });
+    });
     (V.scenes || []).forEach((sc, si) => {
-      const title = sc.title || uiText('sceneFallbackTitle', { n: si + 1 });
-      entries.push({ sceneIndex: si, sceneTitle: title, text: title, norm: title.toLowerCase(), time: sc.start, isTitle: true });
+      const fallbackTitle = sc.title || uiText('sceneFallbackTitle', { n: si + 1 });
       for (const c of (sc.cues || [])) {
         if (!c || !c.text) continue;
+        const absT = sc.start + (c.start || 0);
+        const activeCh = V.chapterAt ? V.chapterAt(absT) : null;
         entries.push({
-          sceneIndex: si,
-          sceneTitle: title,
+          sceneIndex: activeCh ? activeCh.index : si,
+          sceneTitle: (activeCh && activeCh.title) || fallbackTitle,
           text: c.text,
           norm: c.text.toLowerCase(),
-          time: sc.start + (c.start || 0),
+          time: absT,
           isTitle: false,
         });
       }
@@ -67,7 +73,7 @@
       : h('span', { class: 'chap-it-title' },
           h('span', null, hit.sceneTitle),
           h('span', { class: 'chap-hit-sub' }, buildHighlightedSnippet(hit.text, query)));
-    const ppt = V.pptMode && V._pptRuntime;
+    const ppt = V.pptMode && V._rt.pptRuntime;
     const rowMeta = ppt ? uiText('pptChapPage', { p: ppt.findPageNoForTime(hit.time) }) : ctl.fmtTime(hit.time);
     const row = h('button', { type: 'button', class: 'chap-item' + (idx === activeIdx ? ' on' : '') },
       h('em', null, code),
@@ -78,20 +84,20 @@
   }
 
   function syncDeepLinkLangParam(u) {
-    if (!V.__langOverridden) return;
+    if (!V._rt.langOverridden) return;
     const lang = V.getActiveLang ? V.getActiveLang() : '';
     if (lang && (!V.isSecondaryLocale || V.isSecondaryLocale(lang))) u.searchParams.set('lang', lang);
     else u.searchParams.delete('lang');
   }
 
   function getDeepLink(targetSec) {
-    const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._now || 0)));
+    const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._rt.now || 0)));
     try {
       const u = new URL(location.href);
       u.searchParams.delete('autoplay');
       u.searchParams.delete('_hmr');
       syncDeepLinkLangParam(u);
-      const ppt = V.pptMode && V._pptRuntime;
+      const ppt = V.pptMode && V._rt.pptRuntime;
       if (ppt && targetSec === undefined) {
         u.searchParams.set('ppt', '1');
         u.searchParams.set('page', String(ppt.getPageNo()));
@@ -139,8 +145,8 @@
     timeEl.onclick = async e => {
       e.stopPropagation();
       if (V.sfx) V.sfx('click', 0.45);
-      const ppt = V.pptMode && V._pptRuntime;
-      const sec = Math.max(0, Math.floor(V._now || 0));
+      const ppt = V.pptMode && V._rt.pptRuntime;
+      const sec = Math.max(0, Math.floor(V._rt.now || 0));
       await copyToClipboard(getDeepLink(ppt ? undefined : sec));
       timeEl.dataset.copied = '1';
       timeEl.textContent = ppt
@@ -157,7 +163,7 @@
   function syncAddressBarOnSeek(t) {
     const cfg = V.getCfg();
     const uiCfg = (cfg && cfg.ui) || {};
-    if (!uiCfg.syncUrl || window !== window.top) return;
+    if (!uiCfg.syncUrl || window !== window.top || V._rt.playerCtl?.externalControls) return;
     if (!/^https?:$/i.test(location.protocol)) return;
     const nowTs = performance.now();
     if (nowTs - lastUrlSyncTs < 350) return;
@@ -195,7 +201,7 @@
       refresh('');
       ctl.setOpenMenu('');
       input.blur();
-      ctl.seek(hit.time + 0.02);
+      V.player.chapters.openResult(hit.time);
     };
 
     function refresh(raw) {
@@ -256,9 +262,9 @@
   V.search = searchTranscript;
   V.getDeepLink = getDeepLink;
   V.openSearch = function (initialQuery) {
-    if (!V._playerCtl || V._playerCtl.isRecord || !searchInputEl) return;
+    if (!V._rt.playerCtl || V._rt.playerCtl.isRecord || !searchInputEl) return;
     document.body.classList.add('ui-active');
-    V._playerCtl.setOpenMenu('chap');
+    V._rt.playerCtl.setOpenMenu('chap');
     void searchInputEl.offsetWidth;
     if (initialQuery !== undefined) {
       searchInputEl.value = String(initialQuery);
@@ -272,7 +278,7 @@
     id: 'builtin-search-deeplink',
     onStart(ctl) {
       cachedIndex = null;
-      if (ctl.isRecord) return;
+      if (ctl.isRecord || ctl.externalControls) return;
       mountChapterSearch(ctl);
       bindTimeDeepLinkCopy(ctl);
     },
@@ -289,7 +295,7 @@
       if (timeElRef) timeElRef.title = uiText(V.pptMode ? 'copyPageTip' : 'copyTimeTip');
     },
     onSeek(t) {
-      if (!V._isRecord) syncAddressBarOnSeek(t);
+      if (!V._rt.isRecord) syncAddressBarOnSeek(t);
     },
   });
 })(globalThis.V = globalThis.V || {});

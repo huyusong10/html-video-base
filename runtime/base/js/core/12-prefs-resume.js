@@ -7,14 +7,18 @@
   let lastSavedKey = null;
   let boundPageHide = false;
 
-  function getStorageKey() {
+  function storageKeys() {
     const normPath = (location.pathname || '/').replace(/\/index\.html$/i, '/').replace(/\/+$/, '') || '/';
     const lang = V.getActiveLang ? V.getActiveLang() : '';
-    return 'hv:v1:' + normPath + (lang ? ':' + lang : '');
+    const prefix = 'hv:v1:' + normPath;
+    const base = V.getBaseLang();
+    // 只在 HTML 声明母语的旧课程首次启动时使用无后缀键。切回母语仍写此键，兼读旧的显式语种记录。
+    if (!V.config.lang && base && (!lang || lang.toLowerCase() === base.toLowerCase())) return [prefix, prefix + ':' + base];
+    return [prefix + (lang ? ':' + lang : '')];
   }
 
   function canPersist(uiCfg) {
-    return !V._isRecord && Boolean(uiCfg && uiCfg.persist !== false);
+    return !V._rt.isRecord && Boolean(uiCfg && uiCfg.persist !== false);
   }
 
   function canResume(uiCfg) {
@@ -24,8 +28,11 @@
   function readSaved(uiCfg) {
     if (!canPersist(uiCfg)) return null;
     try {
-      const raw = localStorage.getItem(getStorageKey());
-      return raw ? JSON.parse(raw) : null;
+      for (const key of storageKeys()) {
+        const raw = localStorage.getItem(key);
+        if (raw) return JSON.parse(raw);
+      }
+      return null;
     } catch {
       return null;
     }
@@ -35,14 +42,14 @@
     if (!canPersist(uiCfg)) return;
     try {
       const cur = readSaved(uiCfg) || {};
-      localStorage.setItem(getStorageKey(), JSON.stringify(Object.assign(cur, patch)));
+      localStorage.setItem(storageKeys()[0], JSON.stringify(Object.assign(cur, patch)));
     } catch {}
   }
 
   function clearSavedState() {
     lastSavedT = null;
     lastSavedKey = null;
-    try { localStorage.removeItem(getStorageKey()); } catch {}
+    try { storageKeys().forEach(key => localStorage.removeItem(key)); } catch {}
   }
 
   function resolveSavedResumeTime(params, uiCfg, duration) {
@@ -61,10 +68,10 @@
   }
 
   function flushProgress(curNow, isEnded) {
-    const uiCfg = V._getUiCfg ? V._getUiCfg(V.getCfg()) : null;
+    const uiCfg = V._rt.ui.getUiCfg ? V._rt.ui.getUiCfg(V.getCfg()) : null;
     if (!canResume(uiCfg) || !V.duration) return;
     const nextT = resolveProgressTimestamp(curNow, isEnded, uiCfg.resumeMinSec, V.duration);
-    const key = getStorageKey();
+    const [key] = storageKeys();
     if (nextT === null || (nextT === lastSavedT && key === lastSavedKey)) return;
     lastSavedT = nextT;
     lastSavedKey = key;
@@ -72,20 +79,20 @@
   }
 
   V.clearSavedState = clearSavedState;
-  V._prefsRuntime = { readSaved, writeSaved, clearSavedState, resolveSavedResumeTime, flushProgress };
+  V._rt.prefsRuntime = { readSaved, writeSaved, clearSavedState, resolveSavedResumeTime, flushProgress };
 
   V.use({
     id: 'builtin-prefs-resume',
     onStart(ctl) {
       if (ctl.isRecord || boundPageHide) return;
       boundPageHide = true;
-      addEventListener('pagehide', () => flushProgress(V._now || 0, false));
+      addEventListener('pagehide', () => flushProgress(V._rt.now || 0, false));
     },
     onRateChange(rate) {
-      writeSaved(V._getUiCfg(V.getCfg()), { rate });
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), { rate });
     },
     onSoundChange(st) {
-      writeSaved(V._getUiCfg(V.getCfg()), {
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), {
         volume: st.volume,
         muted: st.rawMuted,
         voice: st.rawVoiceOn,
@@ -93,13 +100,13 @@
       });
     },
     onSubsChange(subs) {
-      writeSaved(V._getUiCfg(V.getCfg()), { subs });
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), { subs });
     },
     onEnded() {
-      const uiCfg = V._getUiCfg(V.getCfg());
+      const uiCfg = V._rt.ui.getUiCfg(V.getCfg());
       if (!canResume(uiCfg)) return;
       lastSavedT = 0;
-      lastSavedKey = getStorageKey();
+      lastSavedKey = storageKeys()[0];
       writeSaved(uiCfg, { t: 0 });
     },
     onRender(st) {

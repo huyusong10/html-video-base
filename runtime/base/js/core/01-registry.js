@@ -1,5 +1,57 @@
 /* core/01-registry.js · 微内核注册表与开放扩展契约（Plugin / Transition / Control / Preset / Layer / Locale） */
 (function (V) {
+  const rt = (V._rt = V._rt || {});
+  rt.factories = rt.factories || {};
+  rt.ui = rt.ui || {};
+
+  // 先读取加载前（loading.js、sandbox）可能写入的 V.* 标志，再挂载 _rt 兼容访问器
+  function defineRtAlias(prop, key, defaultVal) {
+    const hasOwn = Object.prototype.hasOwnProperty.call(V, prop);
+    const prev = hasOwn ? V[prop] : undefined;
+    if (rt[key] === undefined) {
+      rt[key] = prev !== undefined ? prev : (typeof defaultVal === 'function' ? defaultVal() : defaultVal);
+    }
+    Object.defineProperty(V, prop, {
+      get() { return rt[key]; },
+      set(val) { rt[key] = val; },
+      configurable: true,
+    });
+  }
+
+  function defineSubAlias(prop, bucket, key) {
+    Object.defineProperty(V, prop, {
+      get() { return bucket[key]; },
+      set(val) { bucket[key] = val; },
+      configurable: true,
+    });
+  }
+
+  const RT_SLOTS = [
+    ['_now', 'now'], ['_clock', 'clock'], ['_isPlaying', 'isPlaying'], ['_isRecord', 'isRecord'],
+    ['_playbackRate', 'playbackRate', 1], ['_masterVolume', 'masterVolume', 1], ['_allMuted', 'allMuted', false],
+    ['_sfxCount', 'sfxCount', 0], ['_renderTick', 'renderTick', 0], ['_inSceneBuild', 'inSceneBuild', false],
+    ['_inSceneUpdate', 'inSceneUpdate', false], ['_currentSceneIdx', 'currentSceneIdx', -1],
+    ['_videoClips', 'videoClips', () => new Set()], ['_loading', 'loading'], ['_playerCtl', 'playerCtl'],
+    ['__activeLang', 'activeLang'], ['__langOverridden', 'langOverridden'],
+    ['__ignoreBakedLayout', 'ignoreBakedLayout'], ['__anchorErrors', 'anchorErrors'],
+    ['__anchorErrorKeys', 'anchorErrorKeys'], ['_speech', 'speech'], ['_speechKey', 'speechKey'],
+    ['_frameRuntime', 'frameRuntime'], ['_layersRuntime', 'layersRuntime'],
+    ['_checkpointsRuntime', 'checkpointsRuntime'], ['_subtitlesRuntime', 'subtitlesRuntime'],
+    ['_prefsRuntime', 'prefsRuntime'], ['_pptRuntime', 'pptRuntime'],
+  ];
+  for (const [prop, key, fallback] of RT_SLOTS) defineRtAlias(prop, key, fallback);
+
+  for (const [prop, key] of [
+    ['_getUiCfg', 'getUiCfg'], ['_makeCtrlIcon', 'makeCtrlIcon'], ['_swapBtnIcon', 'swapBtnIcon'],
+    ['_fmtTime', 'fmtTime'], ['_fmtRate', 'fmtRate'],
+  ]) defineSubAlias(prop, rt.ui, key);
+
+  for (const [prop, key] of [
+    ['_createSpeech', 'createSpeech'], ['_createAudioRuntime', 'createAudioRuntime'],
+    ['_createPptRuntime', 'createPptRuntime'], ['_createPlayerCapabilities', 'createPlayerCapabilities'],
+    ['_createPlayerDownloads', 'createPlayerDownloads'], ['_freezePlayerData', 'freezePlayerData'],
+  ]) defineSubAlias(prop, rt.factories, key);
+
   const DEFAULTS = [
     ['scenes', () => []],
     ['layers', () => []],
@@ -15,7 +67,6 @@
     ['c', () => ({})],
     ['checkpointState', () => ({})],
     ['pointer', () => ({ x: 960, y: 540, rawX: 960, rawY: 540, nx: 0, ny: 0, sx: 0, sy: 0, presence: 0, active: false, inside: false, down: false, overUI: false })],
-    ['_videoClips', () => new Set()],
   ];
   for (const [k, make] of DEFAULTS) {
     if (!V[k]) V[k] = make();
@@ -70,7 +121,10 @@
   };
 
   V.control = function (def) {
-    if (def) upsertById(V.controls, def);
+    if (def) {
+      upsertById(V.controls, def);
+      V.emit('onControlsChange', def.id);
+    }
     return V;
   };
 
@@ -80,7 +134,10 @@
   };
 
   V.locale = function (lang, dict) {
-    if (lang && dict) V.locales[lang] = dict;
+    if (lang && dict) {
+      V.locales[lang] = dict;
+      V._invalidateCfg();
+    }
     return V;
   };
 
@@ -101,6 +158,7 @@
     }
     if (!def || !def.name) return V;
     V.presets[def.name] = def;
+    V._invalidateCfg();
     if (def.auto) V.activatePreset(def.name);
     return V;
   };
@@ -127,6 +185,7 @@
     const p = V.presets[name];
     if (!p || p._applied) return;
     p._applied = true;
+    V._invalidateCfg();
     if (p.defaults) V.themeDefaults = Object.assign({}, V.themeDefaults || {}, p.defaults);
     if (p.tokens) applyTokens(p.tokens);
     if (Array.isArray(p.stylesheets)) p.stylesheets.forEach(injectStylesheet);
@@ -191,7 +250,7 @@
     const regHit = regKeys.find(k => k.toLowerCase() === low);
     if (regHit) return regHit;
     const cfgLoc = V.config && V.config.locales;
-    if (cfgLoc === true) return q;
+    if (cfgLoc === true) return /^[a-z\d]+(?:[-_][a-z\d]+)*$/i.test(q) ? q : '';
     if (!Array.isArray(cfgLoc) || !cfgLoc.length) return '';
     for (const item of cfgLoc) {
       const code = extractCfgLocaleCode(item);
@@ -201,8 +260,8 @@
   }
 
   V.getActiveLang = function () {
-    if (V.__langOverridden) return V.__activeLang || (V.config && V.config.lang) || '';
-    if (V.__activeLang) return V.__activeLang;
+    if (rt.langOverridden) return rt.activeLang || (V.config && V.config.lang) || '';
+    if (rt.activeLang) return rt.activeLang;
     if (typeof location !== 'undefined' && location.search) {
       const q = resolveOptInQueryLang(new URLSearchParams(location.search).get('lang'));
       if (q) return q;
@@ -210,11 +269,13 @@
     return (V.config && V.config.lang) || '';
   };
 
+  let documentBaseLang;
   function resolveBaseLang() {
     if (V.config && V.config.lang) return String(V.config.lang);
     const docEl = typeof document !== 'undefined' && document.documentElement;
-    const htmlLang = docEl && docEl.getAttribute && docEl.getAttribute('lang');
-    return htmlLang || '';
+    // 切换语言会改写 <html lang>；课程的原始语种必须在首次读取时保留。
+    if (documentBaseLang === undefined && docEl?.getAttribute) documentBaseLang = docEl.getAttribute('lang') || '';
+    return documentBaseLang || '';
   }
 
   function sameLangFamily(a, b) {
@@ -229,14 +290,25 @@
 
   V.isSecondaryLocale = function (lang = V.getActiveLang()) {
     if (!lang) return false;
-    if (V.locales && V.locales[lang]) return true;
     const base = resolveBaseLang();
+    // 母语也可以登记界面译文，此时仍要使用原始音轨和原始 timings.js。
+    if (base && String(lang).toLowerCase() === base.toLowerCase()) return false;
+    if (V.locales && V.locales[lang]) return true;
     return base ? !sameLangFamily(lang, base) : true;
   };
 
-  V.isVoiceLocaleMatch = function (voice = V.voice) {
+  V.isSharedVoice = function (cfg = V.config) {
+    return Boolean(cfg && (cfg.sharedVoice || cfg.voiceLang));
+  };
+
+  V.registerRenderer = function (spec) {
+    if (spec) V.gl = spec;
+    return V;
+  };
+
+  V.isVoiceLocaleMatch = function (voice = V.voice, lang = V.getActiveLang()) {
     if (!voice) return false;
-    const lang = V.getActiveLang();
+    if (V.isSharedVoice()) return true;
     if (voice.lang) return lang ? voice.lang === lang : !V.isSecondaryLocale(voice.lang);
     return !V.isSecondaryLocale(lang);
   };
@@ -299,9 +371,17 @@
     return Object.assign({}, a || {}, b || {}, c || {});
   }
 
-  V.getCfg = function () {
+  let cfgVersion = 0;
+  let cfgCache = { key: '', value: null };
+
+  V._invalidateCfg = function () {
+    cfgVersion++;
+    cfgCache.key = '';
+    cfgCache.value = null;
+  };
+
+  V.getCfg = function (lang = V.getActiveLang()) {
     V.applyConfiguredPresets();
-    const lang = V.getActiveLang();
     const loc = (lang && V.locales[lang]) || null;
     const locCfg = extractLocaleCfg(loc);
     const td = V.themeDefaults || {}, vc = V.config || {};
@@ -319,5 +399,15 @@
     const strings = mergeOptionalDict(mergeOptionalDict(pd.strings, td.strings), vc.strings, loc && loc.strings);
     if (strings) merged.strings = strings;
     return merged;
+  };
+
+  // 单渲染 tick 内对只读热路径复用合并结果；renderTick <= 0 时直接重新合并以兼容首帧前与测试动态改写 V.config。
+  V._cfgSnapshot = function (lang = V.getActiveLang()) {
+    if (!(rt.renderTick > 0)) return V.getCfg(lang);
+    const key = `${lang || ''}\0${rt.renderTick}\0${cfgVersion}`;
+    if (cfgCache.key === key && cfgCache.value) return cfgCache.value;
+    const value = V.getCfg(lang);
+    cfgCache = { key, value };
+    return value;
   };
 })(globalThis.V = globalThis.V || {});

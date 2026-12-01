@@ -434,19 +434,38 @@ body.record #checkpoint-overlay { display: none !important; }
 }
 .cp-btn.is-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 
-/* 未播放时的居中引导胶囊 */
+/* 舞台中央播放/恢复大按钮：未开播首屏与中途暂停、播完态保持完全一致的圆形图标按钮 */
 #start-hint {
-  position: fixed; left: 50%; top: calc((100% - var(--ctrl-layout-h, var(--ctrl-h))) / 2); transform: translate(-50%, -50%);
-  z-index: 32; pointer-events: none;
-  padding: 12px 26px; border-radius: 999px;
-  background: rgba(15, 23, 42, 0.88); color: #f8fafc;
-  border: 1.5px solid rgba(255, 255, 255, 0.20);
-  font: 500 15px/1 var(--font-sans); letter-spacing: 0.04em;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.28);
-  transition: opacity 0.25s;
+  position: fixed; left: 50%; top: var(--start-hint-top, calc((100% - var(--ctrl-layout-h, var(--ctrl-h))) / 2)); transform: translate(-50%, -50%);
+  z-index: 32; pointer-events: auto; cursor: pointer; user-select: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 68px; height: 68px; padding: 0; border-radius: 50%;
+  background: rgba(15, 23, 42, 0.78); color: #f8fafc;
+  backdrop-filter: blur(8px);
+  border: 1.5px solid rgba(255, 255, 255, 0.30);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45);
+  transition: opacity 0.22s, border-color 0.16s, background 0.16s, transform 0.16s;
 }
-body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]) #start-hint { top: 50%; }
-body.playing #start-hint, body.started #start-hint, body.record #start-hint { opacity: 0; }
+#start-hint .ctrl-ico { width: 28px; height: 28px; }
+body:not(.is-ended) #start-hint .ctrl-ico { transform: translateX(1.5px); }
+#start-hint:hover {
+  background: rgba(15, 23, 42, 0.94);
+  border-color: rgba(255, 255, 255, 0.60);
+}
+body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]) #start-hint { top: var(--start-hint-top, 50%); }
+body.playing #start-hint,
+body.record #start-hint,
+body.ppt-mode #start-hint,
+body.is-buffering-center #start-hint,
+body.sandbox-mode #start-hint,
+body:has(#checkpoint-overlay.is-open) #start-hint,
+#start-hint[hidden] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 外部底栏的停靠高度由宿主声明，全屏时也以宿主最新布局为准。 */
+body.ctrl-external:not(.record) #viewport { bottom: var(--ctrl-layout-h, 0px); }
 
 /* 底部播放控制栏（默认 PotPlayer 式悬浮：鼠标移入视频即显、静止自动隐退、移出窗口速隐、全屏同步隐鼠） */
 #controls {
@@ -467,13 +486,14 @@ body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]) #contr
   opacity: 0;
   transition: opacity 0.16s ease;
 }
-body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]):is(.ui-active, .scrubbing, .menu-open, .ui-keyboard:has(:where(#controls) :focus-visible)) #controls {
+/* 开播后暂停态（.started:not(.playing)）始终保持控制栏可见，避免暂停按钮隐退消失 */
+body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]):is(.ui-active, .scrubbing, .menu-open, .started:not(.playing):not(.ppt-mode), .ui-keyboard:has(:where(#controls) :focus-visible)) #controls {
   opacity: 1;
 }
-body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]):not(.record):is(.ui-active, .scrubbing, .menu-open, .ui-keyboard:has(:where(#controls) :focus-visible)) #stage {
+body:is(.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]):not(.record):is(.ui-active, .scrubbing, .menu-open, .started:not(.playing):not(.ppt-mode), .ui-keyboard:has(:where(#controls) :focus-visible)) #stage {
   --ctrl-dodge: var(--ctrl-overlap, 52px);
 }
-body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-active, .scrubbing, .menu-open, .ui-keyboard:has(:where(#controls) :focus-visible)) #viewport {
+body:is(.web-full, .os-full, [data-video-host-fullscreen]):not(.ctrl-external).playing:not(.ui-active, .scrubbing, .menu-open, .ui-keyboard:has(:where(#controls) :focus-visible)) #viewport {
   cursor: none;
 }
 
@@ -538,6 +558,7 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
 #controls :where(button.on),
 #controls.chap-open :where(.chap-trigger),
 #controls.rate-open :where(.rate-trigger),
+#controls.lang-open :where(.lang-trigger),
 #controls.sound-open :where([data-act="mute"]) {
   background: var(--ctrl-btn-active-bg);
   border-color: var(--ctrl-btn-active-border);
@@ -667,14 +688,17 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
 .chap-caret .ctrl-ico { width: 13px; height: 13px; }
 #controls.chap-open .chap-caret { transform: rotate(180deg); }
 
-.rate-wrap {
+.rate-wrap,
+.lang-wrap {
   position: relative;
   flex: none;
   display: inline-flex; align-items: center;
 }
+.lang-wrap[hidden] { display: none; }
 
 .chap-menu,
 .rate-menu,
+.lang-menu,
 .pptx-menu,
 .subs-menu,
 .sound-menu {
@@ -697,6 +721,13 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
 .rate-menu {
   left: 50%;
   width: var(--ctrl-rate-menu-w);
+  padding: 5px; gap: 2px;
+  transform: translate(-50%, 6px);
+}
+.lang-menu {
+  left: 50%;
+  min-width: 124px;
+  width: max-content;
   padding: 5px; gap: 2px;
   transform: translate(-50%, 6px);
 }
@@ -751,7 +782,8 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
   opacity: 1; visibility: visible; transform: translateY(0);
   transition: opacity 0.15s, transform 0.15s, visibility 0s;
 }
-#controls.rate-open .rate-menu {
+#controls.rate-open .rate-menu,
+#controls.lang-open .lang-menu {
   opacity: 1; visibility: visible; transform: translate(-50%, 0);
   transition: opacity 0.15s, transform 0.15s, visibility 0s;
 }
@@ -809,9 +841,11 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
   cursor: pointer; color: var(--ctrl-fg);
 }
 .chap-item:hover,
-.rate-item:hover { background: rgba(255, 255, 255, 0.10); }
+.rate-item:hover,
+#controls .lang-item:hover { background: rgba(255, 255, 255, 0.10); }
 .chap-item.on,
-.rate-item.on { background: var(--ctrl-btn-active-bg); color: var(--ctrl-btn-active-fg); }
+.rate-item.on,
+#controls .lang-item.on { background: var(--ctrl-btn-active-bg); color: var(--ctrl-btn-active-fg); }
 .chap-item em {
   font-style: normal; font-size: 0.85em;
   padding: 1px 5px; border-radius: var(--ctrl-radius);
@@ -823,6 +857,7 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
 .chap-item small { font-size: 0.85em; color: var(--ctrl-muted); font-variant-numeric: tabular-nums; }
 
 .rate-item,
+.lang-item,
 .sound-item {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 7px 11px; border-radius: var(--ctrl-radius);
@@ -830,9 +865,19 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+#controls .lang-item {
+  width: 100%;
+  height: auto;
+  border: 0;
+  background: transparent;
+  padding: 7px 11px;
+  justify-content: space-between;
+}
 .rate-item i,
+.lang-item i,
 .sound-item i { font-style: normal; font-size: 0.85em; opacity: 0; }
 .rate-item.on i,
+.lang-item.on i,
 .sound-item:is(.on, :has(:checked)) i { opacity: 1; }
 .sound-item:not(.on, :has(:checked)) { opacity: 0.62; }
 .sound-item:hover { background: rgba(255, 255, 255, 0.12); opacity: 1; }
@@ -899,13 +944,15 @@ body:is(.web-full, .os-full, [data-video-host-fullscreen]).playing:not(.ui-activ
   }
   #controls.ppt-bar > .ppt-spacer { display: none; }
   #controls > .chap-wrap { flex: 1 1 0; }
-  #controls > :is(.chap-wrap, .rate-wrap, .subs-wrap, .pptx-wrap) { position: static; }
-  #controls :is(.chap-menu, .rate-menu, .subs-menu, .sound-menu, .pptx-menu) {
+  #controls > :is(.chap-wrap, .rate-wrap, .lang-wrap, .subs-wrap, .pptx-wrap) { position: static; }
+  #controls :is(.chap-menu, .rate-menu, .lang-menu, .subs-menu, .sound-menu, .pptx-menu) {
     max-width: calc(100% - 16px);
   }
   #controls .chap-menu { left: 8px; right: auto; }
-  #controls .rate-menu { left: auto; right: 8px; transform: translateY(6px); }
-  #controls.rate-open .rate-menu { transform: translateY(0); }
+  #controls .rate-menu,
+  #controls .lang-menu { left: auto; right: 8px; transform: translateY(6px); }
+  #controls.rate-open .rate-menu,
+  #controls.lang-open .lang-menu { transform: translateY(0); }
   #controls :is(.subs-menu, .pptx-menu) { right: 8px; }
   #controls .pptx-download-option { white-space: normal; }
 }

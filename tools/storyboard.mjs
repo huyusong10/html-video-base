@@ -3,7 +3,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ROOT, listVideoIds, loadVideoSandbox, loadChromium, findBrowserExecutable, getSandboxCfg, normalizeCliArgs } from './lib/paths.mjs';
+import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg } from './lib/paths.mjs';
+import { launchChromium } from './lib/browser.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 import { startEphemeralVideoServer } from './lib/http-static.mjs';
 
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -16,15 +18,16 @@ function fmtTime(s) {
 }
 
 function parseStoryboardArgs(rawInput) {
-  const rawArgs = normalizeCliArgs(rawInput);
-  const langIdx = rawArgs.indexOf('--lang');
-  const lang = langIdx >= 0 && rawArgs[langIdx + 1] ? rawArgs[langIdx + 1] : '';
-  const pos = rawArgs.filter((a, i) => !a.startsWith('--') && (langIdx < 0 || i !== langIdx + 1));
+  const { values, positionals: pos } = parseCliFlags(rawInput, {
+    lang: { type: 'string', default: '' },
+    'per-cue': { type: 'boolean', default: false },
+    pdf: { type: 'boolean', default: false },
+  });
   const defaultVideo = listVideoIds()[0] || 'starter';
   const firstIsHtml = pos.length === 1 && /\.html$/i.test(pos[0]);
   const videoId = firstIsHtml ? defaultVideo : (pos[0] || defaultVideo);
   const outHtml = firstIsHtml ? path.resolve(pos[0]) : path.resolve(pos[1] || path.join(ROOT, `${videoId}-storyboard.html`));
-  return { videoId, outHtml, perCue: rawArgs.includes('--per-cue'), wantPdf: rawArgs.includes('--pdf'), lang };
+  return { videoId, outHtml, perCue: values['per-cue'], wantPdf: values.pdf, lang: values.lang };
 }
 
 async function captureShot(page, sampleT, quality) {
@@ -153,12 +156,7 @@ const H = cfg.height || 1080;
 const scenes = sandbox.V.scenes || [];
 
 const { srv, port } = await startEphemeralVideoServer();
-const chromium = await loadChromium(ROOT);
-const browser = await chromium.launch({
-  executablePath: findBrowserExecutable(),
-  headless: true,
-  args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist'],
-});
+const browser = await launchChromium(ROOT, { headless: true, webgl: true });
 
 try {
   const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });

@@ -32,7 +32,7 @@
     return w;
   }
 
-  const normKey = V._speechKey;
+  const normKey = V._rt.speechKey;
 
   function findNth(haystack, needle, nth = 1) {
     if (!needle) return -1;
@@ -46,12 +46,12 @@
   }
 
   function recordAnchorError(entry) {
-    if (!Array.isArray(V.__anchorErrors)) return;
+    if (!Array.isArray(V._rt.anchorErrors)) return;
     const key = `${entry.scene}|${entry.lineIdx}|${entry.keyword}|${entry.reason}`;
-    if (!V.__anchorErrorKeys) V.__anchorErrorKeys = new Set();
-    if (V.__anchorErrorKeys.has(key)) return;
-    V.__anchorErrorKeys.add(key);
-    V.__anchorErrors.push(entry);
+    if (!V._rt.anchorErrorKeys) V._rt.anchorErrorKeys = new Set();
+    if (V._rt.anchorErrorKeys.has(key)) return;
+    V._rt.anchorErrorKeys.add(key);
+    V._rt.anchorErrors.push(entry);
   }
 
   function parseAnchorOpts(optsOrOffset) {
@@ -107,6 +107,13 @@
     if (typeof console !== 'undefined' && console.warn) console.warn(`[V.at] S${si}L${lineIdx}: ${msg}`);
   }
 
+  function resolveFallbackAnchor(cue, needle, nth, dur) {
+    const textEst = estimateCharAnchor(cue.text || '', needle, nth, dur);
+    if (textEst != null) return textEst;
+    if (cue.spoken) return estimateCharAnchor(cue.spoken, needle, nth, dur);
+    return null;
+  }
+
   function resolveAnchor(sc, si, lineIdx, keyword, optsOrOffset) {
     const cue = sc.cues[lineIdx];
     if (!cue) {
@@ -121,9 +128,9 @@
     const wb = words && words.length ? matchWordBoundary(words, needle, nth) : null;
     if (wb != null) return Math.max(0, cue.start + wb + offset);
 
-    const est = estimateCharAnchor(cue.text || '', needle, nth, cue.end - cue.start);
+    const est = resolveFallbackAnchor(cue, needle, nth, cue.end - cue.start);
     if (est == null) {
-      warnBrokenAnchor(si, sc, lineIdx, keyword, cue.text || '');
+      warnBrokenAnchor(si, sc, lineIdx, keyword, cue.spoken || cue.text || '');
       return Math.max(0, cue.start + offset);
     }
     return Math.max(0, cue.start + est + offset);
@@ -136,7 +143,7 @@
       at: (i, kw, opts) => resolveAnchor(sc, si, i, kw, opts),
       t: (key, fb, vars) => (V.t ? V.t(key, fb, vars, si) : (fb === undefined ? key : fb)),
       sfx: (type, vol) => (V.sfx ? V.sfx(type, vol) : false),
-      frame: V._frameRuntime ? V._frameRuntime.forScene(sc, si) : null,
+      frame: V._rt.frameRuntime ? V._rt.frameRuntime.forScene(sc, si) : null,
       dur: sc.duration,
       clock: 0,
       alive: 0,
@@ -281,15 +288,23 @@
     return (sc.id && scenes[sc.id]) || scenes[si] || null;
   }
 
-  function applyLocaleLine(lineObj, scLoc, li) {
-    if (!scLoc) return lineObj;
-    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
-    if (!rawOv && !scLoc.anchors) return lineObj;
+  function mergeLocalizedLine(lineObj, scLoc, rawOv) {
     const patch = typeof rawOv === 'string' ? { text: rawOv } : (rawOv || {});
     const mergedAnchors = Object.assign({}, lineObj.anchors || {}, scLoc.anchors || {}, patch.anchors || {});
     const merged = Object.assign({}, lineObj, patch, { anchors: mergedAnchors });
     if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'speechText')) delete merged.speechText;
+    // 多语种各自配音时清理基线 spoken；共用单语配音（sharedVoice）时保留原配音文本。
+    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'spoken') && !(V.isSharedVoice && V.isSharedVoice())) {
+      delete merged.spoken;
+    }
     return merged;
+  }
+
+  function applyLocaleLine(lineObj, scLoc, li) {
+    if (!scLoc) return lineObj;
+    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
+    if (!rawOv && !scLoc.anchors) return lineObj;
+    return mergeLocalizedLine(lineObj, scLoc, rawOv);
   }
 
   function buildCueEntry(lineObj, cueStart, cueEnd) {
@@ -323,6 +338,7 @@
   }
 
   function isLangBakedMatch(baked) {
+    if (V.isSharedVoice && V.isSharedVoice()) return true;
     const activeLang = typeof V.getActiveLang === 'function' ? V.getActiveLang() : '';
     if (baked.lang) {
       return activeLang ? baked.lang === activeLang : !(V.isSecondaryLocale && V.isSecondaryLocale(baked.lang));
@@ -342,7 +358,7 @@
   }
 
   function isBakedValid(baked) {
-    if (!baked || V.__ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
+    if (!baked || V._rt.ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
     if (!Number.isFinite(baked.duration) || baked.duration <= 0) return false;
     if (!Array.isArray(baked.scenes) || baked.scenes.length !== V.scenes.length) return false;
     return V.scenes.every((sc, idx) => isBakedSceneValid(sc, baked.scenes[idx]));
@@ -352,7 +368,7 @@
     const bCue = bSc ? bSc.cues[li] : null;
     if (bCue) return [bCue[0], bCue[1]];
     const vDur = voiceDurs[si] && voiceDurs[si][li];
-    const d = vDur || lineObj.dur || Math.max(1.2, weight(lineObj.text) / CPS);
+    const d = vDur || lineObj.dur || Math.max(1.2, weight(lineObj.spoken || lineObj.text) / CPS);
     return [lt, lt + d];
   }
 
@@ -363,7 +379,10 @@
 
   function shouldUseExactSubs(exactSubs, lineObj, lineWords) {
     if (!exactSubs || !exactSubs.length) return false;
-    if (!V.__ignoreBakedLayout) return true;
+    // 共用单语配音但切换译文字幕时，只有字幕文本匹配当前语种才直接复用 exactSubs，否则按外语词表切分译文。
+    if (!V._rt.ignoreBakedLayout) {
+      return (V.isSharedVoice && V.isSharedVoice()) ? isExactSubsTextMatch(exactSubs, lineObj.text) : true;
+    }
     if (lineWords && lineWords.length) return false;
     return isExactSubsTextMatch(exactSubs, lineObj.text);
   }
@@ -431,11 +450,11 @@
     sc.lines.forEach((lineObj, li) => {
       const [cueStart, cueEnd] = resolveCueTiming(bSc, voiceInfo.durs, si, li, lineObj, lt, pacing.CPS);
       const cue = buildCueEntry(lineObj, cueStart, cueEnd);
-      cue.spoken = V._speech.line(lineObj, `S${si}L${li}`);
+      cue.spoken = V._rt.speech.line(lineObj, `S${si}L${li}`);
       sc.cues.push(cue);
       const exactSubs = voiceInfo.subs[si] && voiceInfo.subs[si][li];
       const lineWords = voiceInfo.words[si] && voiceInfo.words[si][li];
-      appendLineSubCues(sc, lineObj, cueStart, cueEnd, exactSubs, lineWords, V._speech.speak);
+      appendLineSubCues(sc, lineObj, cueStart, cueEnd, exactSubs, lineWords, V._rt.speech.speak);
       lt = cueEnd + pacing.GAP + (lineObj.pause || 0);
     });
 
@@ -480,10 +499,64 @@
     return vv.segs.map(scSegs => (Array.isArray(scSegs) ? scSegs.map(normalizeLineSegs) : []));
   }
 
+  function resolveChapterTitle(ch, scLoc, si) {
+    const map = scLoc && scLoc.chapters;
+    const hit = map && ch.id ? map[ch.id] : null;
+    if (hit) return typeof hit === 'string' ? hit : (hit.title || ch.title);
+    return V.t ? V.t(ch.title, ch.title, null, si) : ch.title;
+  }
+
+  function collectSceneChapters(sc, si) {
+    const scLoc = getSceneLocaleOverride(sc, si);
+    const raw = typeof sc.chapters === 'function' ? sc.chapters(makeCtx(sc, si), sc, si) : sc.chapters;
+    if (!Array.isArray(raw) || !raw.length) {
+      return [{ id: sc.id || null, sceneIndex: si, title: sc.title, lt: 0, start: sc.start, pptAt: sc.pptAt, pptSkip: sc.pptSkip }];
+    }
+    return raw.map(ch => {
+      const lt = clamp(Number(ch && ch.at) || 0, 0, Math.max(0, sc.duration - 0.02));
+      return {
+        id: (ch && ch.id) || null,
+        sceneIndex: si,
+        title: resolveChapterTitle(ch || {}, scLoc, si),
+        lt,
+        start: sc.start + lt,
+        pptAt: ch && ch.pptAt,
+        pptSkip: Boolean(ch && ch.pptSkip),
+      };
+    });
+  }
+
+  function buildChaptersTable() {
+    const items = [];
+    V.scenes.forEach((sc, si) => items.push(...collectSceneChapters(sc, si)));
+    V.chapters = items.map((ch, idx) => {
+      const next = items[idx + 1];
+      const endT = next ? next.start : V.duration;
+      return { ...ch, index: idx, duration: Math.max(0.05, endT - ch.start) };
+    });
+  }
+
+  V.getChapters = function () {
+    if (Array.isArray(V.chapters) && V.chapters.length) return V.chapters;
+    return (V.scenes || []).map((sc, i) => ({
+      id: sc.id || null, index: i, sceneIndex: i, title: sc.title, start: sc.start || 0, duration: sc.duration || 0, lt: 0,
+    }));
+  };
+
+  V.chapterAt = function (t) {
+    const list = V.getChapters();
+    if (!list.length) return null;
+    const val = Number(t) || 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (val >= list[i].start - 0.005) return list[i];
+    }
+    return list[0];
+  };
+
   V.layout = function () {
     const cfg = V.getCfg();
     const pacing = getPacing(cfg);
-    V._speech = V._createSpeech(cfg);
+    V._rt.speech = V._rt.factories.createSpeech(cfg);
     const vv = (V.getActiveVoice ? V.getActiveVoice() : V.voice) || {};
     const voiceInfo = { durs: vv.durations || [], subs: resolveVoiceSubCues(vv), words: vv.words || [] };
     V.scenes.forEach((sc, si) => syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
@@ -498,8 +571,9 @@
 
     V.duration = useBaked && typeof baked.duration === 'number' ? baked.duration : Math.max(0.1, t);
     V.totalDuration = V.duration;
+    buildChaptersTable();
     collectGlKeyframes();
-    V.emit('onLayout', { duration: V.duration, scenes: V.scenes });
+    V.emit('onLayout', { duration: V.duration, scenes: V.scenes, chapters: V.chapters });
   };
 
   // 采样 30Hz 真实语音振幅包络（0..1），驱动数字人真口型与声波可视化

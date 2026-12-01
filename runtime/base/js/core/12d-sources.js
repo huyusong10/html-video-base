@@ -20,7 +20,7 @@
         lifetime.abort();
       };
     });
-    const work = Promise.resolve(V._loading?.waitForPaint?.()).then(() => {
+    const work = Promise.resolve(V._rt.loading?.waitForPaint?.()).then(() => {
       if (lifetime.signal.aborted) throw aborted();
       timer = setTimeout(expire, waitMs);
       return definition.initialize?.({ signal: lifetime.signal, mode: V.environment.mode });
@@ -59,7 +59,7 @@
         if (cause?.name === 'AbortError') throw cause;
         throw new Error(`Frame source "${definition.id}" failed during initialization: ${cause?.message ?? String(cause)}`, { cause });
       });
-      initialized.catch(error => { if (!disposed) V._frameRuntime.report(error); });
+      initialized.catch(error => { if (!disposed) V._rt.frameRuntime.report(error); });
       return initialized;
     }
 

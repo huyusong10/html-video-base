@@ -1,6 +1,10 @@
 node_modules/
 .runtime/
 dist/
+tests/
+runtime/base/js/core/
+tools/assemble-engine.mjs
+CONTRIBUTING.md
 **/__pycache__/
 **/*.pyc
 **/.DS_Store

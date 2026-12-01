@@ -84,8 +84,8 @@
   }
 
   function computeEffectiveSfxVol(baseVol) {
-    if (V._isRecord || V._allMuted) return 0;
-    const master = V._masterVolume === undefined ? 1 : Number(V._masterVolume);
+    if (V._rt.isRecord || V._rt.allMuted) return 0;
+    const master = V._rt.masterVolume === undefined ? 1 : Number(V._rt.masterVolume);
     const cfgGain = resolveDraftSfxGain();
     if (master <= 0.001 || cfgGain <= 0) return 0;
     return clamp((Number.isFinite(baseVol) ? baseVol : 0.6) * master * cfgGain, 0, 1);
@@ -96,7 +96,7 @@
     const effVol = computeEffectiveSfxVol(parsed.vol);
     if (effVol <= 0.001) return false;
     const ok = parsed.src ? playUrlSfx(parsed.src, effVol) : playSynthTone(parsed.type, effVol);
-    if (ok) V._sfxCount = (V._sfxCount || 0) + 1;
+    if (ok) V._rt.sfxCount = (V._rt.sfxCount || 0) + 1;
     return ok;
   }
 
@@ -154,7 +154,7 @@
   }
 
   function connectLiveReload() {
-    if (typeof EventSource === 'undefined' || V._isRecord) return;
+    if (typeof EventSource === 'undefined' || V._rt.isRecord) return;
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
     try {
       const es = new EventSource('/__hmr');
@@ -162,7 +162,7 @@
         const msg = JSON.parse(ev.data || '{}');
         if (msg.type === 'css') { hotReloadStylesheets(); return; }
         if (msg.type === 'reload') {
-          try { sessionStorage.setItem('__video_hmr_t', String(V._now || 0)); } catch {}
+          try { sessionStorage.setItem('__video_hmr_t', String(V._rt.now || 0)); } catch {}
           location.reload();
         }
       };

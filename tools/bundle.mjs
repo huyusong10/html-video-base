@@ -14,8 +14,9 @@ import {
 } from './lib/offline-manifest.mjs';
 import {
   ROOT, PKG_ROOT, VIDEOS_DIR, RUNTIME_BASE_DIR, TEMPLATES_DIR,
-  listVideoIds, normalizeCliArgs, isMainModule,
+  listVideoIds, isMainModule,
 } from './lib/paths.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 
 export {
   OFFLINE_MANIFEST_FILE,
@@ -27,27 +28,66 @@ export {
 };
 
 function parseBundleArgs(rawArgv) {
-  const argv = normalizeCliArgs(rawArgv);
-  let outDir = '';
-  let single = false;
-  let offlinePack = false;
-  const ids = [];
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--out' && i + 1 < argv.length) { outDir = path.resolve(argv[++i]); continue; }
-    if (a === '--single') { single = true; continue; }
-    if (a === '--offline-pack') { offlinePack = true; continue; }
-    if (a === '--all' || a.startsWith('--')) continue;
-    ids.push(a);
-  }
-  const targets = ids.length ? ids : listVideoIds();
+  const { values, positionals } = parseCliFlags(rawArgv, {
+    out: { type: 'string' },
+    single: { type: 'boolean' },
+    all: { type: 'boolean' },
+    'offline-pack': { type: 'boolean' },
+    'include-three': { type: 'boolean' },
+  });
+  const outDir = values.out ? path.resolve(values.out) : '';
+  const single = Boolean(values.single);
+  const offlinePack = Boolean(values['offline-pack']);
+  const includeThree = Boolean(values['include-three']);
+  const targets = positionals.length ? positionals : listVideoIds();
   const resolvedOut = outDir || (single && targets[0] ? path.join(ROOT, 'dist', targets[0]) : path.join(ROOT, 'dist'));
-  return { targets, outDir: resolvedOut, single, offlinePack };
+  return { targets, outDir: resolvedOut, single, offlinePack, includeThree };
 }
 
 function copyIfExists(src, dst) {
   if (!fs.existsSync(src)) return;
   fs.cpSync(src, dst, { recursive: true, force: true });
+}
+
+const THREE_REF_RE = /(?:base\/js\/gl\.js|base\/vendor\/three|three\.custom\.min\.js)/i;
+const SCAN_THREE_EXTS = new Set(['.html', '.js', '.mjs']);
+
+function dirReferencesBuiltinThree(dir) {
+  if (!fs.existsSync(dir)) return false;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (dirReferencesBuiltinThree(full)) return true;
+    } else if (entry.isFile() && SCAN_THREE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+      if (THREE_REF_RE.test(fs.readFileSync(full, 'utf8'))) return true;
+    }
+  }
+  return false;
+}
+
+function needsBuiltinThree(scanDirs, includeThree) {
+  return Boolean(includeThree) || scanDirs.some(dirReferencesBuiltinThree);
+}
+
+function shouldSkipRuntimeRel(rel, includeThree) {
+  // core/*.js 已拼装为 engine.js，index.mjs 与 player-host.mjs 不在静态课程页面中加载。
+  if (rel === 'js/core' || rel.startsWith('js/core/')) return true;
+  if (rel === 'js/index.mjs' || rel === 'js/player-host.mjs') return true;
+  if (!includeThree && (rel === 'js/gl.js' || rel === 'vendor/three' || rel.startsWith('vendor/three/'))) return true;
+  return false;
+}
+
+function copyRuntimeBase(srcBase, dstBase, { includeThree = false } = {}) {
+  if (!fs.existsSync(srcBase)) return;
+  fs.cpSync(srcBase, dstBase, {
+    recursive: true,
+    force: true,
+    filter: src => {
+      const rel = path.relative(srcBase, src).replace(/\\/g, '/');
+      return !rel || !shouldSkipRuntimeRel(rel, includeThree);
+    },
+  });
 }
 
 function rewriteTextRefs(filePath, replacements) {
@@ -248,9 +288,13 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
   const srcVideo = resolveVideoSource(videoId, videosDir);
   const targetOut = outDir || path.join(projectRoot, 'dist', videoId);
   const versioned = readVersionedAssets(srcVideo);
+  const includeThree = needsBuiltinThree(
+    [srcVideo, path.join(videosDir, 'themes'), path.join(videosDir, 'assets')],
+    options.includeThree
+  );
   withBundleOutput(targetOut, staging => {
     const sharedAssetsDir = path.join(videosDir, 'assets');
-    copyIfExists(RUNTIME_BASE_DIR, path.join(staging, 'base'));
+    copyRuntimeBase(RUNTIME_BASE_DIR, path.join(staging, 'base'), { includeThree });
     copyIfExists(path.join(videosDir, 'base'), path.join(staging, 'base'));
     copyIfExists(sharedAssetsDir, path.join(staging, 'assets'));
     copyIfExists(path.join(videosDir, 'themes'), path.join(staging, 'themes'));
@@ -274,11 +318,11 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
   return targetOut;
 }
 
-function buildStaticSite(outDir, targets, sources, versioned) {
-  copyIfExists(RUNTIME_BASE_DIR, path.join(outDir, 'base'));
-  copyIfExists(path.join(VIDEOS_DIR, 'base'), path.join(outDir, 'base'));
-  copyIfExists(path.join(VIDEOS_DIR, 'assets'), path.join(outDir, 'assets'));
-  copyIfExists(path.join(VIDEOS_DIR, 'themes'), path.join(outDir, 'themes'));
+function buildStaticSite(outDir, targets, sources, versioned, includeThree, videosDir = VIDEOS_DIR) {
+  copyRuntimeBase(RUNTIME_BASE_DIR, path.join(outDir, 'base'), { includeThree });
+  copyIfExists(path.join(videosDir, 'base'), path.join(outDir, 'base'));
+  copyIfExists(path.join(videosDir, 'assets'), path.join(outDir, 'assets'));
+  copyIfExists(path.join(videosDir, 'themes'), path.join(outDir, 'themes'));
 
   const versionedPaths = [];
   for (let i = 0; i < targets.length; i++) {
@@ -288,19 +332,25 @@ function buildStaticSite(outDir, targets, sources, versioned) {
     versionedPaths.push(...versionBundleAssets(courseDir, versioned[i]).map(rel => `${targets[i]}/${rel}`));
   }
 
-  for (const entry of fs.readdirSync(VIDEOS_DIR, { withFileTypes: true })) {
-    if (entry.isFile()) copyIfExists(path.join(VIDEOS_DIR, entry.name), path.join(outDir, entry.name));
+  for (const entry of fs.readdirSync(videosDir, { withFileTypes: true })) {
+    if (entry.isFile()) copyIfExists(path.join(videosDir, entry.name), path.join(outDir, entry.name));
   }
   writeVersionedCacheHeaders(outDir, versionedPaths);
 }
 
 export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), options = {}) {
-  const targets = videoIds && videoIds.length ? videoIds : listVideoIds();
+  const projectRoot = options.projectRoot ? path.resolve(options.projectRoot) : ROOT;
+  const videosDir = options.projectRoot ? path.join(projectRoot, 'videos') : VIDEOS_DIR;
+  const targets = videoIds && videoIds.length ? videoIds : listVideoIds(videosDir);
   if (!targets.length) throw new Error('No videos found under videos/ to bundle.');
-  const sources = targets.map(id => resolveVideoSource(id, VIDEOS_DIR));
+  const sources = targets.map(id => resolveVideoSource(id, videosDir));
   const versioned = sources.map(readVersionedAssets);
+  const includeThree = needsBuiltinThree(
+    [...sources, path.join(videosDir, 'themes'), path.join(videosDir, 'assets')],
+    options.includeThree
+  );
   withBundleOutput(outDir, staging => {
-    buildStaticSite(staging, targets, sources, versioned);
+    buildStaticSite(staging, targets, sources, versioned, includeThree, videosDir);
     if (options.offlinePack) {
       injectOfflineManifestLink(path.join(staging, 'index.html'), './offline-manifest.json');
       injectOfflineUnzipGuard(path.join(staging, 'index.html'), { checkGlobal: 'VIDEO_MANIFEST' });
@@ -316,11 +366,11 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
 }
 
 if (isMainModule(import.meta.url)) {
-  const { targets, outDir, single, offlinePack } = parseBundleArgs(process.argv.slice(2));
+  const { targets, outDir, single, offlinePack, includeThree } = parseBundleArgs(process.argv.slice(2));
   if (single) {
     if (targets.length !== 1) throw new Error(`"--single" requires a single video id, got: ${targets.join(', ') || '(none)'}`);
-    bundleSingleVideo(targets[0], outDir, ROOT, { offlinePack });
+    bundleSingleVideo(targets[0], outDir, ROOT, { offlinePack, includeThree });
   } else {
-    bundleStaticSite(targets, outDir, { offlinePack });
+    bundleStaticSite(targets, outDir, { offlinePack, includeThree });
   }
 }

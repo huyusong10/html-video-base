@@ -26,7 +26,7 @@
 
 ## 控制播放与定位画面
 
-业务按钮使用 `V.player` 控制播放器：
+业务按钮使用 `V.player` 控制播放器。完整替换视频或 PPT 底栏时，可以按能力读取状态、订阅变化并从父页面接入。[宿主底栏与多语言接口](player-host.md)
 
 ```js
 V.player.goToScene('intro');

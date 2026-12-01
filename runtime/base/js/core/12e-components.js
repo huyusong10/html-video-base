@@ -140,7 +140,7 @@
         const k = clamp(blend);
         const target = Object.assign({}, docked, overrides);
         if (options.resolve) return options.resolve(k, target, frame);
-        const align = V.pptMode ? 'center' : (V._subtitlesRuntime?.getAppearance().align || 'left');
+        const align = V.pptMode ? 'center' : (V._rt.subtitlesRuntime?.getAppearance().align || 'left');
         if (k <= 0.001) return { pos: align };
         if (align === 'center') {
           const limit = typeof target.maxWidth === 'number' ? `${target.maxWidth}px` : target.maxWidth;

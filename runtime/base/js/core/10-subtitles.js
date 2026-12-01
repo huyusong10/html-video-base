@@ -15,10 +15,10 @@
   let updateSubTick = 0;
   let sceneScopedSpec = false;
   let appliedSubSpec = null;
-  let subSize = 'medium', subAlign = 'left';
+  let subSize = 'medium', subAlign = 'center';
 
   function getSubCfg() {
-    const cfg = V.getCfg();
+    const cfg = V._cfgSnapshot();
     return Object.assign({}, cfg.subtitles || {}, V.subtitles || {});
   }
 
@@ -66,11 +66,11 @@
   }
 
   V.setSubLayout = function (spec) {
-    if (V._inSceneBuild) {
+    if (V._rt.inSceneBuild) {
       buildSubSpec = spec;
       sceneScopedSpec = true;
-    } else if (V._inSceneUpdate) {
-      updateSubTick = V._renderTick || 1;
+    } else if (V._rt.inSceneUpdate) {
+      updateSubTick = V._rt.renderTick || 1;
       sceneScopedSpec = true;
     } else {
       globalOverrideSpec = spec;
@@ -116,7 +116,7 @@
       applySubLayout(typeof spec === 'function' ? spec(lt, sc.ctx, sc) : spec);
       return;
     }
-    if (updateSubTick > 0 && updateSubTick !== (V._renderTick || 0)) {
+    if (updateSubTick > 0 && updateSubTick !== (V._rt.renderTick || 0)) {
       updateSubTick = 0;
       sceneScopedSpec = buildSubSpec != null;
       applySubLayout(buildSubSpec != null ? buildSubSpec : resolveDefaultSubSpec());
@@ -142,14 +142,14 @@
     const lineCue = activeCueIdx >= 0 ? sc.cues[activeCueIdx] : null;
     const info = {
       frame: V.getFrameState(),
-      t: now, clock, alive: clock, playing: Boolean(V._isPlaying), pointer: V.pointer,
+      t: now, clock, alive: clock, playing: Boolean(V._rt.isPlaying), pointer: V.pointer,
       lt, scene: sc, sceneIndex: idx, lineCue, speaking: Boolean(cue), energy: V.getSceneEnergy(sc, idx, lt),
     };
     fn(cue, info, { subs, lead: subLead, tail: subTail, speaker: subSpeaker, text: subText });
   }
 
   function pickPptCue(sc) {
-    const note = V._pptRuntime && V._pptRuntime.getCurrentNote ? V._pptRuntime.getCurrentNote() : '';
+    const note = V._rt.pptRuntime && V._rt.pptRuntime.getCurrentNote ? V._rt.pptRuntime.getCurrentNote() : '';
     const text = note || (sc.cues || []).filter(c => c && !c.pptSkip && c.text).map(c => c.text.trim()).join(' ');
     if (text) return { cue: { start: 0, end: sc.duration, text, speaker: null }, activeCueIdx: -1 };
     return { cue: null, activeCueIdx: -1 };
@@ -184,5 +184,5 @@
     return activeCueIdx;
   }
 
-  V._subtitlesRuntime = { bindSubElements, applySubLayout, resetSceneSubLayout, prepareVideoCue, updateSubs, getAppearance, setAppearance };
+  V._rt.subtitlesRuntime = { bindSubElements, applySubLayout, resetSceneSubLayout, prepareVideoCue, updateSubs, getAppearance, setAppearance };
 })(globalThis.V = globalThis.V || {});

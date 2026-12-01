@@ -234,7 +234,7 @@
     function cleanupRenderer() {
       if (!cleanup) {
         cleanup = Promise.resolve().then(() => renderer.dispose?.(context()));
-        cleanup.catch(error => V._frameRuntime.report(error, current?.frame));
+        cleanup.catch(error => V._rt.frameRuntime.report(error, current?.frame));
       }
       return cleanup;
     }

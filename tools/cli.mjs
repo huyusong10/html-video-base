@@ -8,6 +8,7 @@ import {
   listVideoIds, resolvePython, loadVideoSandbox, resolveLangMediaPaths, getSandboxCfg,
   normalizeCliArgs, isMainModule,
 } from './lib/paths.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 
 function run(bin, args, label, extraEnv = {}) {
   if (label) console.log(label);
@@ -20,28 +21,17 @@ function run(bin, args, label, extraEnv = {}) {
   if (r.status !== 0) process.exit(r.status || 1);
 }
 
-function parseFlag(args, name, fallback = null) {
-  const eq = args.find(a => a.startsWith(`${name}=`));
-  if (eq !== undefined) return eq.slice(name.length + 1) || fallback;
-  const idx = args.indexOf(name);
-  if (idx < 0 || idx + 1 >= args.length) return fallback;
-  const next = args[idx + 1];
-  return next.startsWith('--') ? fallback : next;
-}
-
-function stripFlags(args, valueFlags = []) {
-  const out = [];
-  const vf = new Set(valueFlags);
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (vf.has(a)) {
-      if (i + 1 < args.length && !args[i + 1].startsWith('--')) i++;
-      continue;
-    }
-    if (!a.startsWith('--')) out.push(a);
-  }
-  return out;
-}
+const BUILD_CLI_SPEC = {
+  provider: { type: 'string' },
+  voice: { type: 'string' },
+  model: { type: 'string' },
+  speed: { type: 'string' },
+  bitrate: { type: 'string' },
+  lang: { type: 'string' },
+  'mix-only': { type: 'boolean' },
+  visual: { type: 'boolean' },
+  strict: { type: 'boolean' },
+};
 
 function copyTemplateDir(src, dest, replacements) {
   fs.mkdirSync(dest, { recursive: true });
@@ -84,12 +74,17 @@ function exportSkillDoc(outDir) {
 }
 
 function cmdSkill(args) {
-  exportSkillDoc(parseFlag(args, '--out', null));
+  const { values } = parseCliFlags(args, { out: { type: 'string' } });
+  exportSkillDoc(values.out || null);
 }
 
 function cmdInit(args) {
-  const pos = stripFlags(args, ['--title', '--aspect']);
-  const videoId = pos[0];
+  const { values, positionals } = parseCliFlags(args, {
+    title: { type: 'string' },
+    aspect: { type: 'string' },
+    skill: { type: 'boolean' },
+  });
+  const videoId = positionals[0];
   if (!videoId || !/^[a-zA-Z0-9_-]+$/.test(videoId)) {
     console.error('Usage: html-video init <video-id> [--title "标题"] [--aspect 16:9|9:16|1:1] [--skill]');
     process.exit(1);
@@ -101,8 +96,8 @@ function cmdInit(args) {
   }
   const localTpl = path.join(ROOT, 'templates/starter');
   const tplDir = fs.existsSync(localTpl) ? localTpl : path.join(TEMPLATES_DIR, 'starter');
-  const title = parseFlag(args, '--title', `${videoId} 视频演示`);
-  const [width, height] = resolveAspectDims(parseFlag(args, '--aspect', '16:9'));
+  const title = values.title || `${videoId} 视频演示`;
+  const [width, height] = resolveAspectDims(values.aspect || '16:9');
 
   copyTemplateDir(tplDir, targetDir, {
     '__VIDEO_ID__': videoId,
@@ -112,7 +107,7 @@ function cmdInit(args) {
     '__STAGE_WIDTH__': String(width),
     '__STAGE_HEIGHT__': String(height),
   });
-  if (args.includes('--skill')) exportSkillDoc(null);
+  if (values.skill) exportSkillDoc(null);
   console.log(`✅ Created new video at videos/${videoId} (${width}x${height})`);
   console.log(`  Preview draft: npx html-video serve -> http://localhost:8765/${videoId}/?dev=1`);
   console.log(`  Build audio  : npx html-video build ${videoId}`);
@@ -120,34 +115,40 @@ function cmdInit(args) {
   console.log(`  Read docs    : npx html-video docs`);
 }
 
-function collectBuildTtsEnv(args) {
+function collectBuildTtsEnv(values) {
   const env = {};
   const map = [
-    ['--provider', 'TTS_PROVIDER'],
-    ['--voice', 'TTS_VOICE'],
-    ['--model', 'TTS_MODEL'],
-    ['--speed', 'TTS_SPEED'],
-    ['--bitrate', 'AUDIO_BITRATE'],
+    ['provider', 'TTS_PROVIDER'],
+    ['voice', 'TTS_VOICE'],
+    ['model', 'TTS_MODEL'],
+    ['speed', 'TTS_SPEED'],
+    ['bitrate', 'AUDIO_BITRATE'],
   ];
   for (const [flag, key] of map) {
-    const val = parseFlag(args, flag);
-    if (val) env[key] = val;
+    if (values[flag]) env[key] = values[flag];
   }
   return env;
 }
 
 function resolveBuildTarget(args) {
-  const pos = stripFlags(args, ['--provider', '--voice', '--model', '--speed', '--bitrate', '--lang']);
-  const videoId = pos[0] || listVideoIds()[0];
-  const lang = parseFlag(args, '--lang', '');
+  const { values, positionals } = parseCliFlags(args, BUILD_CLI_SPEC);
+  const videoId = positionals[0] || listVideoIds()[0];
+  const lang = values.lang || '';
   const videoDir = videoId ? path.join(VIDEOS_DIR, videoId) : '';
   if (!videoId || !fs.existsSync(videoDir)) {
     console.error(`Error: Video directory not found for '${videoId || ''}' under ${VIDEOS_DIR}`);
     process.exit(1);
   }
-  const ttsEnv = collectBuildTtsEnv(args);
+  const ttsEnv = collectBuildTtsEnv(values);
   if (lang) ttsEnv.VIDEO_LANG = lang;
-  return { videoId, lang, videoDir, ttsEnv, langArgs: lang ? ['--lang', lang] : [] };
+  return {
+    videoId,
+    lang,
+    videoDir,
+    ttsEnv,
+    langArgs: lang ? ['--lang', lang] : [],
+    flags: values,
+  };
 }
 
 function assertMixReady(videoId, lang) {
@@ -178,7 +179,7 @@ function assertMixReady(videoId, lang) {
 }
 
 function cmdMix(args) {
-  const { videoId, lang, videoDir, ttsEnv, langArgs } = resolveBuildTarget(args);
+  const { videoId, lang, videoDir, ttsEnv, langArgs, flags } = resolveBuildTarget(args);
   const { timingsRel, audioRel, bgmRel } = assertMixReady(videoId, lang);
   const py = resolvePython(ROOT, true);
   const rtDir = path.join(ROOT, '.runtime', `mix-${videoId}${lang ? '-' + lang : ''}`);
@@ -205,16 +206,16 @@ function cmdMix(args) {
   fs.rmSync(rtDir, { recursive: true, force: true });
 
   const verifyArgs = [path.join(TOOLS_DIR, 'verify-sync.mjs'), videoId, '--stamp-baked', ...langArgs];
-  if (args.includes('--visual')) verifyArgs.push('--visual');
-  if (args.includes('--strict')) verifyArgs.push('--strict');
+  if (flags.visual) verifyArgs.push('--visual');
+  if (flags.strict) verifyArgs.push('--strict');
   run(process.execPath, verifyArgs, `[3/3] Stamping bakedLayout & running audio-visual sync verification...`, mixEnv);
 
   console.log(`Offline remix complete for '${videoId}${lang ? ':' + lang : ''}'.`);
 }
 
 function cmdBuild(args) {
-  if (args.includes('--mix-only')) { cmdMix(args); return; }
-  const { videoId, lang, videoDir, ttsEnv, langArgs } = resolveBuildTarget(args);
+  const { videoId, lang, videoDir, ttsEnv, langArgs, flags } = resolveBuildTarget(args);
+  if (flags['mix-only']) { cmdMix(args); return; }
   const py = resolvePython(ROOT, true);
   const rtDir = path.join(ROOT, '.runtime', `build-${videoId}${lang ? '-' + lang : ''}`);
   const linesJson = path.join(rtDir, 'lines.json');
@@ -246,8 +247,8 @@ function cmdBuild(args) {
   fs.rmSync(rtDir, { recursive: true, force: true });
 
   const verifyArgs = [path.join(TOOLS_DIR, 'verify-sync.mjs'), videoId, '--stamp-baked', ...langArgs];
-  if (args.includes('--visual')) verifyArgs.push('--visual');
-  if (args.includes('--strict')) verifyArgs.push('--strict');
+  if (flags.visual) verifyArgs.push('--visual');
+  if (flags.strict) verifyArgs.push('--strict');
   run(process.execPath, verifyArgs, `[4/4] Stamping bakedLayout & running audio-visual sync verification...`, ttsEnv);
 
   console.log(`Build complete for '${videoId}${lang ? ':' + lang : ''}'.`);
@@ -263,13 +264,16 @@ function getPkgVersion() {
 }
 
 function cmdDocs(args) {
-  const isEn = args.includes('--en') || parseFlag(args, '--lang', '') === 'en';
+  const { values } = parseCliFlags(args, { en: { type: 'boolean' }, lang: { type: 'string' } });
+  const isEn = Boolean(values.en) || values.lang === 'en';
   const readmeFile = isEn ? 'README.en.md' : 'README.md';
   const lines = isEn ? [
     `html-video-base v${getPkgVersion()} — Documentation & Quick Guide`,
     `  Manual (EN) : ${path.join(PKG_ROOT, 'README.en.md')}`,
     `  Manual (ZH) : ${path.join(PKG_ROOT, 'README.md')}`,
     `  Agent Skill : ${path.join(PKG_ROOT, 'skills/html-video/SKILL.md')}`,
+    `  Config/Audio: ${path.join(PKG_ROOT, 'skills/html-video/references/configuration-and-audio.md')}`,
+    `  Player/Theme: ${path.join(PKG_ROOT, 'skills/html-video/references/player-and-theming.md')}`,
     `  i18n Guide  : ${path.join(PKG_ROOT, 'skills/html-video/references/i18n.md')}`,
     `  Online Docs : https://github.com/huyusong10/html-video-base#readme`,
     '  Quick Start :',
@@ -282,6 +286,8 @@ function cmdDocs(args) {
     `  中文手册    : ${path.join(PKG_ROOT, 'README.md')}`,
     `  英文手册    : ${path.join(PKG_ROOT, 'README.en.md')}`,
     `  Agent 规范  : ${path.join(PKG_ROOT, 'skills/html-video/SKILL.md')}`,
+    `  配置与混音  : ${path.join(PKG_ROOT, 'skills/html-video/references/configuration-and-audio.md')}`,
+    `  播放器与主题: ${path.join(PKG_ROOT, 'skills/html-video/references/player-and-theming.md')}`,
     `  多语言指南  : ${path.join(PKG_ROOT, 'skills/html-video/references/i18n.md')}`,
     `  在线文档    : https://github.com/huyusong10/html-video-base#readme`,
     '  常用起步命令:',
@@ -303,14 +309,14 @@ function printHelp() {
     '  html-video skill [--out .agents/skills/html-video]',
     '  html-video docs [--en]',
     '  html-video serve [port] [host] [--no-watch]',
-    '  html-video build [video-id] [--lang en] [--provider edge|openai|elevenlabs|azure|http|command] [--voice ...] [--speed ...] [--bitrate 128k] [--mix-only] [--visual]',
-    '  html-video mix [video-id] [--lang en] [--bitrate 128k] [--visual]',
+    '  html-video build [video-id] [--lang en] [--provider edge|openai|elevenlabs|azure|http|command] [--voice ...] [--speed ...] [--bitrate 160k] [--mix-only] [--visual]',
+    '  html-video mix [video-id] [--lang en] [--bitrate 160k] [--visual]',
     '  html-video verify [video-id ...] [--stamp-baked] [--visual] [--strict] [--lang en]',
     '  html-video audit [video-id ...] [--strict] [--screenshots <dir>] [--lang en]',
     '  html-video storyboard [video-id] [out.html] [--per-cue] [--pdf] [--lang en]',
     '  html-video pptx <video-id> [out.pptx | --publish] [--mode image|editable] [--pages 1,3-5] [--lang en]',
     '  html-video render [video-id] [output.mp4] [--workers N] [--scene K] [--range t0:t1] [--fps N] [--res 4k|1080p|WxH] [--scale N] [--encoder auto|libx264|h264_nvenc|h264_qsv|...] [--quality N] [--preset P] [--lang en] [--no-bgm] [--no-cache] [--no-frame-reuse]',
-    '  html-video bundle [video-id ... | --single | --all] [--offline-pack] [--out dist]',
+    '  html-video bundle [video-id ... | --single | --all] [--offline-pack] [--include-three] [--out dist]',
     '',
     `Docs: npx html-video docs | ${path.join(PKG_ROOT, 'README.md')}`,
   ].join('\n'));

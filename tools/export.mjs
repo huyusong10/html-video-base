@@ -2,20 +2,21 @@
 // 用法：node tools/export.mjs <video-id> <out-lines.json> <out-cues.json> [--lang en]
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, listVideoIds, loadVideoSandbox, probeSceneAnchors, getSandboxCfg, normalizeCliArgs } from './lib/paths.mjs';
+import { ROOT, listVideoIds, loadVideoSandbox, probeSceneAnchors, getSandboxCfg } from './lib/paths.mjs';
+import { resolveBgmPlan } from './lib/media-config.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 import { writeSubtitleFiles } from './lib/subtitles.mjs';
 import { spokenInputDigest } from './lib/speech-input.mjs';
 
 function parseExportArgs(rawArgv) {
-  const argv = normalizeCliArgs(rawArgv);
-  const langIdx = argv.indexOf('--lang');
-  const lang = langIdx >= 0 && argv[langIdx + 1] ? argv[langIdx + 1] : (process.env.VIDEO_LANG || '');
-  const pos = argv.filter((a, i) => !a.startsWith('--') && (langIdx < 0 || i !== langIdx + 1));
+  const { values, positionals: pos } = parseCliFlags(rawArgv, {
+    lang: { type: 'string' },
+  });
   return {
     videoId: pos[0] || listVideoIds()[0],
     outLines: pos[1] || '.runtime/lines.json',
     outCues: pos[2] || '.runtime/cues.json',
-    lang,
+    lang: values.lang || process.env.VIDEO_LANG || '',
   };
 }
 
@@ -115,6 +116,7 @@ const cuesPayload = {
   audioEncoder: process.env.AUDIO_ENCODER || cfg.audioEncoder || 'auto',
   bgmSrc: bgmRel === null ? false : bgmRel,
   bgm: cfg.bgm === undefined ? { preset: 'ambient', volume: 0.16, duck: 0.55 } : cfg.bgm,
+  bgmResolved: resolveBgmPlan(cfg),
   sfx: cfg.sfx === undefined ? { preset: 'soft', volume: 0.18 } : cfg.sfx,
   scenes: V.scenes.map((sc, si) => ({
     title: sc.title,

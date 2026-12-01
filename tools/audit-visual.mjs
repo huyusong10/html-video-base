@@ -3,7 +3,9 @@
 // 用法：node tools/audit-visual.mjs [video-id ...] [--strict] [--lang en] [--screenshots .runtime/audit]
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, listVideoIds, loadVideoSandbox, loadChromium, findBrowserExecutable, getSandboxCfg, localizeMediaRel, normalizeCliArgs, isMainModule } from './lib/paths.mjs';
+import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg, localizeMediaRel, isMainModule } from './lib/paths.mjs';
+import { launchChromium } from './lib/browser.mjs';
+import { parseCliFlags } from './lib/cli-args.mjs';
 import { startEphemeralVideoServer } from './lib/http-static.mjs';
 
 function clampInScene(sc, rawT) {
@@ -102,152 +104,109 @@ function installPageAuditHelpers() {
   };
   const collectAuditBoxes = (root, sRect, depth = 0, out = []) => {
     for (const el of Array.from(root.children)) {
-      if (!isVisible(el, 0.15)) continue;
+      if (el.hasAttribute('data-audit-ignore') || !isVisible(el, 0.15)) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
+      if (el.closest('[data-scroll-track]') && rectAreaOverlap(r, sRect) <= 0) continue;
       const isFull = r.width >= sRect.width * 0.85 && r.height >= sRect.height * 0.85;
       if (isFull && el.children.length > 0 && depth < 2) collectAuditBoxes(el, sRect, depth + 1, out);
       else out.push({ el, r });
     }
     return out;
   };
-  window.__auditH = { effectiveAlpha, isVisible, rectAreaOverlap, isOutOfRect, labelOf, collectAuditBoxes };
-}
-
-const IN_PAGE_BROKEN_IMGS = () => {
-  const stage = document.getElementById('stage');
-  if (!stage) return [];
-  return Array.from(stage.querySelectorAll('img'))
-    .filter(img => !img.complete || img.naturalWidth === 0)
-    .map(img => img.getAttribute('src') || '<img/>');
-};
-
-const IN_PAGE_CHAR_COUNT = () => {
-  const sc = document.querySelector('#stage .scene');
-  if (!sc) return 0;
-  let charCount = 0;
-  const walker = document.createTreeWalker(sc, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode())) {
-    if (node.parentElement && window.__auditH.isVisible(node.parentElement, 0.15)) {
-      charCount += (node.nodeValue || '').replace(/\s+/g, '').length;
-    }
-  }
-  return charCount;
-};
-
-const IN_PAGE_HAS_VISUAL = () => {
-  const stage = document.getElementById('stage');
-  const sc = stage ? stage.querySelector('.scene') : null;
-  if (!stage || !sc) return true;
-  const H = window.__auditH;
-  const isBigVisible = el => {
-    if (!H.isVisible(el, 0.15)) return false;
-    const r = el.getBoundingClientRect();
-    return r.width * r.height >= 2500;
-  };
-  for (const el of stage.querySelectorAll('img, canvas, video, iframe')) {
-    if (el.closest('#subs, #controls, #hud')) continue;
-    if (isBigVisible(el)) return true;
-  }
-  for (const el of sc.querySelectorAll('svg path, svg rect, svg circle, svg ellipse, svg polygon, svg polyline, svg line, svg image')) {
-    if (isBigVisible(el)) return true;
-  }
-  return false;
-};
-
-const IN_PAGE_OVERFLOWS = () => {
-  const stage = document.getElementById('stage');
-  const sc = stage ? stage.querySelector('.scene') : null;
-  if (!stage || !sc) return [];
-  const sRect = stage.getBoundingClientRect();
-  const tol = 28 * (sRect.width / (stage.offsetWidth || 1920) || 1);
-  const overflows = [];
-  for (const { el, r } of window.__auditH.collectAuditBoxes(sc, sRect)) {
-    if (window.__auditH.isOutOfRect(r, sRect, tol)) overflows.push(window.__auditH.labelOf(el));
-  }
-  return overflows;
-};
-
-const IN_PAGE_SUB_OVERLAPS = () => {
-  const stage = document.getElementById('stage');
-  const subs = document.getElementById('subs');
-  const sc = stage ? stage.querySelector('.scene') : null;
-  if (!stage || !subs || !sc || !window.__auditH.isVisible(subs, 0.16)) return [];
-  const sRect = stage.getBoundingClientRect();
-  const subRect = subs.getBoundingClientRect();
-  const minArea = subRect.width * subRect.height * 0.35;
-  const overlaps = [];
-  for (const { el, r } of window.__auditH.collectAuditBoxes(sc, sRect)) {
-    if (getComputedStyle(el).position === 'static') continue;
-    if (r.height < sRect.height * 0.85 && el.textContent.trim().length > 8 && window.__auditH.rectAreaOverlap(r, subRect) > minArea) {
-      overlaps.push(window.__auditH.labelOf(el));
-    }
-  }
-  return overlaps;
-};
-
-const IN_PAGE_SIBLING_COLLISIONS = () => {
-  const stage = document.getElementById('stage');
-  const sc = stage ? stage.querySelector('.scene') : null;
-  if (!stage || !sc) return [];
-  const H = window.__auditH;
-  const sRect = stage.getBoundingClientRect();
-  const stageArea = Math.max(1, sRect.width * sRect.height);
-
-  const isCandidateBox = (el, r) => {
-    if (el.hasAttribute('data-allow-overlap') || !H.isVisible(el, 0.35)) return false;
-    if (r.width < 90 || r.height < 38 || r.width * r.height > stageArea * 0.68) return false;
-    return (el.textContent || '').trim().length >= 2;
-  };
-
-  const checkContainer = parent => {
-    const boxes = [];
-    for (const el of Array.from(parent.children)) {
-      const r = el.getBoundingClientRect();
-      if (isCandidateBox(el, r)) boxes.push({ el, r, area: r.width * r.height });
-    }
-    const hits = [];
-    for (let i = 0; i < boxes.length; i++) {
-      for (let j = i + 1; j < boxes.length; j++) {
-        const inter = H.rectAreaOverlap(boxes[i].r, boxes[j].r);
-        const ratio = inter / Math.min(boxes[i].area, boxes[j].area);
-        if (ratio > 0.18) hits.push(`${H.labelOf(boxes[i].el)} ↔ ${H.labelOf(boxes[j].el)} (${Math.round(ratio * 100)}%)`);
+  const brokenImgs = stage => (stage ? Array.from(stage.querySelectorAll('img')).filter(img => !img.complete || img.naturalWidth === 0).map(img => img.getAttribute('src') || '<img/>') : []);
+  const countChars = sc => {
+    if (!sc) return 0;
+    let charCount = 0;
+    const walker = document.createTreeWalker(sc, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const el = node.parentElement;
+      if (el && !el.closest('[data-audit-ignore]') && isVisible(el, 0.15)) {
+        charCount += (node.nodeValue || '').replace(/\s+/g, '').length;
       }
     }
-    return hits;
+    return charCount;
   };
-
-  const containers = [sc, ...Array.from(sc.children).filter(c => H.isVisible(c, 0.35))];
-  const collisions = [];
-  for (const c of containers) collisions.push(...checkContainer(c));
-  return collisions.slice(0, 4);
-};
-
-const IN_PAGE_SMALL_FONTS = minFontPx => {
-  if (!minFontPx || minFontPx <= 0) return [];
-  const sc = document.querySelector('#stage .scene');
-  if (!sc) return [];
-  const H = window.__auditH;
-  const seen = new Set();
-  const issues = [];
-  const checkNode = node => {
-    const txt = (node.nodeValue || '').trim();
-    const el = node.parentElement;
-    if (!txt || !el || el.closest('[data-allow-small-font], pre, code') || !H.isVisible(el, 0.25)) return;
-    const px = parseFloat(getComputedStyle(el).fontSize || '18');
-    if (px >= minFontPx - 0.5) return;
-    const key = `${H.labelOf(el)}:${Math.round(px)}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      issues.push(`${H.labelOf(el)} (${Math.round(px)}px < ${minFontPx}px: "${txt.slice(0, 14)}")`);
+  const hasBigVisual = (stage, sc) => {
+    if (!stage || !sc) return true;
+    const ok = el => {
+      if (!isVisible(el, 0.15)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width * r.height >= 2500;
+    };
+    for (const el of stage.querySelectorAll('img, canvas, video, iframe')) {
+      if (!el.closest('#subs, #controls, #hud') && ok(el)) return true;
     }
+    for (const el of sc.querySelectorAll('svg path, svg rect, svg circle, svg ellipse, svg polygon, svg polyline, svg line, svg image')) {
+      if (ok(el)) return true;
+    }
+    return false;
   };
-  const walker = document.createTreeWalker(sc, NodeFilter.SHOW_TEXT);
-  let node;
-  while ((node = walker.nextNode()) && issues.length < 3) checkNode(node);
-  return issues;
-};
+  const findOverflows = (stage, sc, sRect, boxes) => {
+    if (!stage || !sc) return [];
+    const tol = 28 * (sRect.width / (stage.offsetWidth || 1920) || 1);
+    return boxes.filter(({ r }) => isOutOfRect(r, sRect, tol)).map(({ el }) => labelOf(el));
+  };
+  const findSubOverlaps = (stage, sc, sRect, boxes) => {
+    const subs = document.getElementById('subs');
+    if (!stage || !subs || !sc || !isVisible(subs, 0.16)) return [];
+    const subRect = subs.getBoundingClientRect();
+    const minArea = subRect.width * subRect.height * 0.35;
+    return boxes
+      .filter(({ el, r }) => getComputedStyle(el).position !== 'static' && r.height < sRect.height * 0.85 && el.textContent.trim().length > 8 && rectAreaOverlap(r, subRect) > minArea)
+      .map(({ el }) => labelOf(el));
+  };
+  const findSiblingCollisions = (stage, sc, sRect) => {
+    if (!stage || !sc) return [];
+    const stageArea = Math.max(1, sRect.width * sRect.height);
+    const isCand = (el, r) => !el.hasAttribute('data-allow-overlap') && !el.hasAttribute('data-audit-ignore') && isVisible(el, 0.35) && r.width >= 90 && r.height >= 38 && r.width * r.height <= stageArea * 0.68 && (el.textContent || '').trim().length >= 2;
+    const checkParent = parent => {
+      const list = Array.from(parent.children).map(el => ({ el, r: el.getBoundingClientRect() })).filter(({ el, r }) => isCand(el, r));
+      const hits = [];
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          const ratio = rectAreaOverlap(list[i].r, list[j].r) / Math.min(list[i].r.width * list[i].r.height, list[j].r.width * list[j].r.height);
+          if (ratio > 0.18) hits.push(`${labelOf(list[i].el)} ↔ ${labelOf(list[j].el)} (${Math.round(ratio * 100)}%)`);
+        }
+      }
+      return hits;
+    };
+    const collisions = [];
+    for (const c of [sc, ...Array.from(sc.children).filter(x => isVisible(x, 0.35))]) collisions.push(...checkParent(c));
+    return collisions.slice(0, 4);
+  };
+  const findSmallFonts = (sc, minFontPx) => {
+    if (!sc || !minFontPx || minFontPx <= 0) return [];
+    const seen = new Set(), issues = [], walker = document.createTreeWalker(sc, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode()) && issues.length < 3) {
+      const txt = (node.nodeValue || '').trim(), el = node.parentElement;
+      if (!txt || !el || el.closest('[data-allow-small-font], [data-audit-ignore], pre, code') || !isVisible(el, 0.25)) continue;
+      const px = parseFloat(getComputedStyle(el).fontSize || '18');
+      if (px >= minFontPx - 0.5) continue;
+      const key = `${labelOf(el)}:${Math.round(px)}`;
+      if (!seen.has(key)) { seen.add(key); issues.push(`${labelOf(el)} (${Math.round(px)}px < ${minFontPx}px: "${txt.slice(0, 14)}")`); }
+    }
+    return issues;
+  };
+  const inspectFrame = minFontPx => {
+    const stage = document.getElementById('stage');
+    const sc = stage ? stage.querySelector('.scene') : null;
+    const sRect = stage ? stage.getBoundingClientRect() : null;
+    const boxes = stage && sc ? collectAuditBoxes(sc, sRect) : [];
+    return {
+      brokenImgs: brokenImgs(stage),
+      charCount: countChars(sc),
+      hasVisual: hasBigVisual(stage, sc),
+      overflows: findOverflows(stage, sc, sRect, boxes),
+      subOverlaps: findSubOverlaps(stage, sc, sRect, boxes),
+      collisions: findSiblingCollisions(stage, sc, sRect),
+      smallFonts: findSmallFonts(sc, minFontPx),
+    };
+  };
+  window.__auditH = { effectiveAlpha, isVisible, rectAreaOverlap, isOutOfRect, labelOf, collectAuditBoxes, inspectFrame };
+}
 
 async function maybeCaptureIssueShot(page, screenshotDir, id, label, savedShots) {
   if (!screenshotDir) return;
@@ -257,35 +216,27 @@ async function maybeCaptureIssueShot(page, screenshotDir, id, label, savedShots)
   savedShots.push(out);
 }
 
-function collectFrameDiagnostics(pt, metrics, vErrors, vWarnings) {
+function collectFrameDiagnostics(pt, metrics, maxChars, vErrors, vWarnings) {
   const { brokenImgs, charCount, hasVisual, overflows, subOverlaps, collisions, smallFonts } = metrics;
   for (const src of brokenImgs) vErrors.push(`${pt.label}: Broken <img> "${src}"`);
   for (const cls of overflows) vWarnings.push(`${pt.label}: Element "${cls}" overflows stage bounds`);
   for (const cls of subOverlaps) vWarnings.push(`${pt.label}: Element "${cls}" overlaps #subs safe zone`);
   for (const pair of collisions) vWarnings.push(`${pt.label}: Sibling layout overlap ${pair}`);
   for (const sf of smallFonts) vWarnings.push(`${pt.label}: Small font ${sf}`);
-  if (charCount > 240) vWarnings.push(`${pt.label}: High on-screen text density (${charCount} chars > 240)`);
+  if (maxChars > 0 && charCount > maxChars) vWarnings.push(`${pt.label}: High on-screen text density (${charCount} chars > ${maxChars})`);
   if (pt.hasCue && charCount === 0 && !hasVisual) {
     vWarnings.push(`${pt.label}: Blank stage (no visible scene content during spoken cue)`);
   }
 }
 
 async function inspectSamplePoint(page, ctx, pt) {
-  const { id, duration, minFontPx, screenshotDir, vErrors, vWarnings, savedShots } = ctx;
+  const { id, duration, minFontPx, maxChars, screenshotDir, vErrors, vWarnings, savedShots } = ctx;
   const errBefore = vErrors.length;
   const warnBefore = vWarnings.length;
 
   await page.evaluate(s => window.V.seekToAsync(s), pt.t);
-  const [brokenImgs, charCount, hasVisual, overflows, subOverlaps, collisions, smallFonts] = await Promise.all([
-    page.evaluate(IN_PAGE_BROKEN_IMGS),
-    page.evaluate(IN_PAGE_CHAR_COUNT),
-    page.evaluate(IN_PAGE_HAS_VISUAL),
-    page.evaluate(IN_PAGE_OVERFLOWS),
-    page.evaluate(IN_PAGE_SUB_OVERLAPS),
-    page.evaluate(IN_PAGE_SIBLING_COLLISIONS),
-    page.evaluate(IN_PAGE_SMALL_FONTS, minFontPx),
-  ]);
-  collectFrameDiagnostics(pt, { brokenImgs, charCount, hasVisual, overflows, subOverlaps, collisions, smallFonts }, vErrors, vWarnings);
+  const metrics = await page.evaluate(px => window.__auditH.inspectFrame(px), minFontPx);
+  collectFrameDiagnostics(pt, metrics, maxChars, vErrors, vWarnings);
 
   if (pt.isMid) {
     const fwdT = pt.t + 1.3;
@@ -325,6 +276,7 @@ async function auditSingleVideo(browser, port, id, opts) {
   const cfg = getSandboxCfg(V);
   const auditCfg = cfg.audit || {};
   const minFontPx = auditCfg.minFontSize === undefined ? 18 : Number(auditCfg.minFontSize);
+  const maxChars = auditCfg.maxChars === false ? 0 : (auditCfg.maxChars === undefined ? 240 : Number(auditCfg.maxChars));
   const optSuffixes = collectConfiguredOptSuffixes(cfg, lang);
 
   const page = await browser.newPage({ viewport: { width: cfg.width || 1920, height: cfg.height || 1080 }, deviceScaleFactor: 1 });
@@ -346,7 +298,7 @@ async function auditSingleVideo(browser, port, id, opts) {
   for (const sel of await page.evaluate(IN_PAGE_CSS_AUDIT)) {
     vErrors.push(`Forbidden infinite CSS animation on "${sel}"`);
   }
-  const ptCtx = { id, duration: V.duration, minFontPx, screenshotDir, vErrors, vWarnings, savedShots };
+  const ptCtx = { id, duration: V.duration, minFontPx, maxChars, screenshotDir, vErrors, vWarnings, savedShots };
   for (const pt of buildSamplePoints(V)) {
     await inspectSamplePoint(page, ptCtx, pt);
   }
@@ -381,12 +333,7 @@ export async function auditVideos(videoIds, { strict = false, lang = '', screens
   let totalErrors = 0, totalWarnings = 0;
   const allShots = [];
   try {
-    const chromium = await loadChromium(ROOT);
-    browser = await chromium.launch({
-      executablePath: findBrowserExecutable(),
-      headless: true,
-      args: ['--use-gl=angle', '--enable-webgl', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'],
-    });
+    browser = await launchChromium(ROOT, { headless: true, webgl: true });
     for (const id of targets) {
       const res = await auditSingleVideo(browser, port, id, { lang, screenshotDir });
       const { errCount, warnCount, screenshots } = reportAuditResult(id, res, strict);
@@ -401,16 +348,17 @@ export async function auditVideos(videoIds, { strict = false, lang = '', screens
 }
 
 function parseAuditCliArgs(rawInput) {
-  const raw = normalizeCliArgs(rawInput);
-  let lang = '', screenshotDir = '';
-  const ids = [];
-  for (let i = 0; i < raw.length; i++) {
-    const a = raw[i];
-    if (a === '--lang' && raw[i + 1]) { lang = raw[++i]; continue; }
-    if (a === '--screenshots' && raw[i + 1]) { screenshotDir = path.resolve(raw[++i]); continue; }
-    if (!a.startsWith('--')) ids.push(a);
-  }
-  return { ids, lang, screenshotDir, strict: raw.includes('--strict') };
+  const { values, positionals } = parseCliFlags(rawInput, {
+    lang: { type: 'string' },
+    screenshots: { type: 'string' },
+    strict: { type: 'boolean' },
+  });
+  return {
+    ids: positionals,
+    lang: values.lang || '',
+    screenshotDir: values.screenshots ? path.resolve(values.screenshots) : '',
+    strict: Boolean(values.strict),
+  };
 }
 
 if (isMainModule(import.meta.url)) {

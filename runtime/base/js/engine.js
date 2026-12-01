@@ -2,6 +2,58 @@
 
 /* core/01-registry.js · 微内核注册表与开放扩展契约（Plugin / Transition / Control / Preset / Layer / Locale） */
 (function (V) {
+  const rt = (V._rt = V._rt || {});
+  rt.factories = rt.factories || {};
+  rt.ui = rt.ui || {};
+
+  // 先读取加载前（loading.js、sandbox）可能写入的 V.* 标志，再挂载 _rt 兼容访问器
+  function defineRtAlias(prop, key, defaultVal) {
+    const hasOwn = Object.prototype.hasOwnProperty.call(V, prop);
+    const prev = hasOwn ? V[prop] : undefined;
+    if (rt[key] === undefined) {
+      rt[key] = prev !== undefined ? prev : (typeof defaultVal === 'function' ? defaultVal() : defaultVal);
+    }
+    Object.defineProperty(V, prop, {
+      get() { return rt[key]; },
+      set(val) { rt[key] = val; },
+      configurable: true,
+    });
+  }
+
+  function defineSubAlias(prop, bucket, key) {
+    Object.defineProperty(V, prop, {
+      get() { return bucket[key]; },
+      set(val) { bucket[key] = val; },
+      configurable: true,
+    });
+  }
+
+  const RT_SLOTS = [
+    ['_now', 'now'], ['_clock', 'clock'], ['_isPlaying', 'isPlaying'], ['_isRecord', 'isRecord'],
+    ['_playbackRate', 'playbackRate', 1], ['_masterVolume', 'masterVolume', 1], ['_allMuted', 'allMuted', false],
+    ['_sfxCount', 'sfxCount', 0], ['_renderTick', 'renderTick', 0], ['_inSceneBuild', 'inSceneBuild', false],
+    ['_inSceneUpdate', 'inSceneUpdate', false], ['_currentSceneIdx', 'currentSceneIdx', -1],
+    ['_videoClips', 'videoClips', () => new Set()], ['_loading', 'loading'], ['_playerCtl', 'playerCtl'],
+    ['__activeLang', 'activeLang'], ['__langOverridden', 'langOverridden'],
+    ['__ignoreBakedLayout', 'ignoreBakedLayout'], ['__anchorErrors', 'anchorErrors'],
+    ['__anchorErrorKeys', 'anchorErrorKeys'], ['_speech', 'speech'], ['_speechKey', 'speechKey'],
+    ['_frameRuntime', 'frameRuntime'], ['_layersRuntime', 'layersRuntime'],
+    ['_checkpointsRuntime', 'checkpointsRuntime'], ['_subtitlesRuntime', 'subtitlesRuntime'],
+    ['_prefsRuntime', 'prefsRuntime'], ['_pptRuntime', 'pptRuntime'],
+  ];
+  for (const [prop, key, fallback] of RT_SLOTS) defineRtAlias(prop, key, fallback);
+
+  for (const [prop, key] of [
+    ['_getUiCfg', 'getUiCfg'], ['_makeCtrlIcon', 'makeCtrlIcon'], ['_swapBtnIcon', 'swapBtnIcon'],
+    ['_fmtTime', 'fmtTime'], ['_fmtRate', 'fmtRate'],
+  ]) defineSubAlias(prop, rt.ui, key);
+
+  for (const [prop, key] of [
+    ['_createSpeech', 'createSpeech'], ['_createAudioRuntime', 'createAudioRuntime'],
+    ['_createPptRuntime', 'createPptRuntime'], ['_createPlayerCapabilities', 'createPlayerCapabilities'],
+    ['_createPlayerDownloads', 'createPlayerDownloads'], ['_freezePlayerData', 'freezePlayerData'],
+  ]) defineSubAlias(prop, rt.factories, key);
+
   const DEFAULTS = [
     ['scenes', () => []],
     ['layers', () => []],
@@ -17,7 +69,6 @@
     ['c', () => ({})],
     ['checkpointState', () => ({})],
     ['pointer', () => ({ x: 960, y: 540, rawX: 960, rawY: 540, nx: 0, ny: 0, sx: 0, sy: 0, presence: 0, active: false, inside: false, down: false, overUI: false })],
-    ['_videoClips', () => new Set()],
   ];
   for (const [k, make] of DEFAULTS) {
     if (!V[k]) V[k] = make();
@@ -72,7 +123,10 @@
   };
 
   V.control = function (def) {
-    if (def) upsertById(V.controls, def);
+    if (def) {
+      upsertById(V.controls, def);
+      V.emit('onControlsChange', def.id);
+    }
     return V;
   };
 
@@ -82,7 +136,10 @@
   };
 
   V.locale = function (lang, dict) {
-    if (lang && dict) V.locales[lang] = dict;
+    if (lang && dict) {
+      V.locales[lang] = dict;
+      V._invalidateCfg();
+    }
     return V;
   };
 
@@ -103,6 +160,7 @@
     }
     if (!def || !def.name) return V;
     V.presets[def.name] = def;
+    V._invalidateCfg();
     if (def.auto) V.activatePreset(def.name);
     return V;
   };
@@ -129,6 +187,7 @@
     const p = V.presets[name];
     if (!p || p._applied) return;
     p._applied = true;
+    V._invalidateCfg();
     if (p.defaults) V.themeDefaults = Object.assign({}, V.themeDefaults || {}, p.defaults);
     if (p.tokens) applyTokens(p.tokens);
     if (Array.isArray(p.stylesheets)) p.stylesheets.forEach(injectStylesheet);
@@ -193,7 +252,7 @@
     const regHit = regKeys.find(k => k.toLowerCase() === low);
     if (regHit) return regHit;
     const cfgLoc = V.config && V.config.locales;
-    if (cfgLoc === true) return q;
+    if (cfgLoc === true) return /^[a-z\d]+(?:[-_][a-z\d]+)*$/i.test(q) ? q : '';
     if (!Array.isArray(cfgLoc) || !cfgLoc.length) return '';
     for (const item of cfgLoc) {
       const code = extractCfgLocaleCode(item);
@@ -203,8 +262,8 @@
   }
 
   V.getActiveLang = function () {
-    if (V.__langOverridden) return V.__activeLang || (V.config && V.config.lang) || '';
-    if (V.__activeLang) return V.__activeLang;
+    if (rt.langOverridden) return rt.activeLang || (V.config && V.config.lang) || '';
+    if (rt.activeLang) return rt.activeLang;
     if (typeof location !== 'undefined' && location.search) {
       const q = resolveOptInQueryLang(new URLSearchParams(location.search).get('lang'));
       if (q) return q;
@@ -212,11 +271,13 @@
     return (V.config && V.config.lang) || '';
   };
 
+  let documentBaseLang;
   function resolveBaseLang() {
     if (V.config && V.config.lang) return String(V.config.lang);
     const docEl = typeof document !== 'undefined' && document.documentElement;
-    const htmlLang = docEl && docEl.getAttribute && docEl.getAttribute('lang');
-    return htmlLang || '';
+    // 切换语言会改写 <html lang>；课程的原始语种必须在首次读取时保留。
+    if (documentBaseLang === undefined && docEl?.getAttribute) documentBaseLang = docEl.getAttribute('lang') || '';
+    return documentBaseLang || '';
   }
 
   function sameLangFamily(a, b) {
@@ -231,14 +292,25 @@
 
   V.isSecondaryLocale = function (lang = V.getActiveLang()) {
     if (!lang) return false;
-    if (V.locales && V.locales[lang]) return true;
     const base = resolveBaseLang();
+    // 母语也可以登记界面译文，此时仍要使用原始音轨和原始 timings.js。
+    if (base && String(lang).toLowerCase() === base.toLowerCase()) return false;
+    if (V.locales && V.locales[lang]) return true;
     return base ? !sameLangFamily(lang, base) : true;
   };
 
-  V.isVoiceLocaleMatch = function (voice = V.voice) {
+  V.isSharedVoice = function (cfg = V.config) {
+    return Boolean(cfg && (cfg.sharedVoice || cfg.voiceLang));
+  };
+
+  V.registerRenderer = function (spec) {
+    if (spec) V.gl = spec;
+    return V;
+  };
+
+  V.isVoiceLocaleMatch = function (voice = V.voice, lang = V.getActiveLang()) {
     if (!voice) return false;
-    const lang = V.getActiveLang();
+    if (V.isSharedVoice()) return true;
     if (voice.lang) return lang ? voice.lang === lang : !V.isSecondaryLocale(voice.lang);
     return !V.isSecondaryLocale(lang);
   };
@@ -301,9 +373,17 @@
     return Object.assign({}, a || {}, b || {}, c || {});
   }
 
-  V.getCfg = function () {
+  let cfgVersion = 0;
+  let cfgCache = { key: '', value: null };
+
+  V._invalidateCfg = function () {
+    cfgVersion++;
+    cfgCache.key = '';
+    cfgCache.value = null;
+  };
+
+  V.getCfg = function (lang = V.getActiveLang()) {
     V.applyConfiguredPresets();
-    const lang = V.getActiveLang();
     const loc = (lang && V.locales[lang]) || null;
     const locCfg = extractLocaleCfg(loc);
     const td = V.themeDefaults || {}, vc = V.config || {};
@@ -322,11 +402,24 @@
     if (strings) merged.strings = strings;
     return merged;
   };
+
+  // 单渲染 tick 内对只读热路径复用合并结果；renderTick <= 0 时直接重新合并以兼容首帧前与测试动态改写 V.config。
+  V._cfgSnapshot = function (lang = V.getActiveLang()) {
+    if (!(rt.renderTick > 0)) return V.getCfg(lang);
+    const key = `${lang || ''}\0${rt.renderTick}\0${cfgVersion}`;
+    if (cfgCache.key === key && cfgCache.value) return cfgCache.value;
+    const value = V.getCfg(lang);
+    cfgCache = { key, value };
+    return value;
+  };
 })(globalThis.V = globalThis.V || {});
 
 /* core/01b-i18n.js - 多语言界面字典、画布文案翻译 (V.t / x.t)、多语种配音缓存与语种发现 */
 (function (V) {
   const UI_ZH = {
+    playAction: '播放', pauseAction: '暂停', replayAction: '重播', playbackRate: '倍速', language: '语言',
+    previousPage: '上一页', nextPage: '下一页', shareLink: '复制链接', cancelDownload: '取消下载',
+    enterFullscreen: '进入全屏', leaveFullscreen: '退出全屏', expandPlayer: '展开播放器', collapsePlayer: '收起播放器',
     buffering: '正在准备播放…',
     loading: '正在加载…',
     loadingFailed: '加载失败',
@@ -403,6 +496,9 @@
   };
 
   const UI_ZH_TW = {
+    playAction: '播放', pauseAction: '暫停', replayAction: '重播', playbackRate: '倍速', language: '語言',
+    previousPage: '上一頁', nextPage: '下一頁', shareLink: '複製連結', cancelDownload: '取消下載',
+    enterFullscreen: '進入全螢幕', leaveFullscreen: '退出全螢幕', expandPlayer: '展開播放器', collapsePlayer: '收起播放器',
     home: '返回主介面',
     startHint: '▶ 點擊畫面開始播放',
     buffering: '正在準備播放…',
@@ -478,6 +574,9 @@
   };
 
   const UI_EN = {
+    playAction: 'Play', pauseAction: 'Pause', replayAction: 'Replay', playbackRate: 'Speed', language: 'Language',
+    previousPage: 'Previous page', nextPage: 'Next page', shareLink: 'Copy link', cancelDownload: 'Cancel download',
+    enterFullscreen: 'Enter fullscreen', leaveFullscreen: 'Exit fullscreen', expandPlayer: 'Expand player', collapsePlayer: 'Collapse player',
     home: 'Back to Home',
     startHint: '▶ Click to play',
     buffering: 'Preparing playback…',
@@ -590,6 +689,12 @@
     return interpolateVars(table[key] || UI_ZH[key] || key, vars);
   };
 
+  // 返回未插值的模板，宿主可以用自己的框架绘制控件并复用课程译文。
+  V.getUiStrings = function () {
+    const lang = V.getActiveLang() || V.getBaseLang();
+    return { ...UI_ZH, ...pickBuiltInUiTable(lang), ...V.config.uiStrings, ...V.locales[lang]?.uiStrings };
+  };
+
   function resolveSceneLocDict(lang, sceneIdx) {
     const scenes = lang && V.locales && V.locales[lang] && V.locales[lang].scenes;
     if (!scenes || sceneIdx == null || sceneIdx < 0) return null;
@@ -612,7 +717,7 @@
 
   V.t = function (key, fallback, vars, sceneIdx) {
     const lang = V.getActiveLang ? V.getActiveLang() : '';
-    const idx = sceneIdx === undefined ? V._currentSceneIdx : sceneIdx;
+    const idx = sceneIdx === undefined ? V._rt.currentSceneIdx : sceneIdx;
     const val = lookupTranslatedEntry(lang, idx, key);
     if (val !== undefined) return interpolateVars(val, vars);
     return interpolateVars(fallback !== undefined ? fallback : key, vars);
@@ -668,7 +773,7 @@
   V.localizeDom = function (root, sceneIdx) {
     if (!root || !root.querySelectorAll || !hasActiveTextLocalization(root)) return;
     root._i18nTouched = true;
-    const idx = sceneIdx === undefined ? V._currentSceneIdx : sceneIdx;
+    const idx = sceneIdx === undefined ? V._rt.currentSceneIdx : sceneIdx;
     const lang = V.getActiveLang ? V.getActiveLang() : '';
     localizeKeyedElements(root, idx);
     localizeLiteralTextNodes(root, lang, idx);
@@ -683,6 +788,10 @@
 
   V.activateCachedVoice = function (lang) {
     V.captureVoice(V.voice);
+    if (V.isSharedVoice && V.isSharedVoice()) {
+      V.voice = V.voices._base || V.voice || null;
+      return Boolean(V.voice);
+    }
     const isSec = V.isSecondaryLocale ? V.isSecondaryLocale(lang) : Boolean(lang);
     if (!isSec) {
       const baseKey = (V.getBaseLang && V.getBaseLang()) || '_base';
@@ -700,10 +809,19 @@
     return NATIVE_LANG_LABELS[String(code || '').toLowerCase()] || String(code);
   }
 
+  function resolveLocaleShortLabel(code, raw) {
+    if (raw && typeof raw === 'object' && raw.shortLabel) return String(raw.shortLabel);
+    const loc = V.locales && V.locales[code];
+    return loc && loc.shortLabel ? String(loc.shortLabel) : undefined;
+  }
+
   function normalizeLocaleEntry(raw) {
     if (!raw) return null;
-    if (typeof raw === 'string') return { code: raw, label: resolveLocaleLabel(raw) };
-    if (raw.code) return { code: String(raw.code), label: resolveLocaleLabel(raw.code, raw.label || raw.name) };
+    if (typeof raw === 'string') return { code: raw, label: resolveLocaleLabel(raw), shortLabel: resolveLocaleShortLabel(raw) };
+    if (raw.code) {
+      const code = String(raw.code);
+      return { code, label: resolveLocaleLabel(code, raw.label || raw.name), shortLabel: resolveLocaleShortLabel(code, raw) };
+    }
     return null;
   }
 
@@ -719,7 +837,10 @@
     const baseCode = (V.getBaseLang && V.getBaseLang()) || 'zh-CN';
     const cfgList = (V.config && Array.isArray(V.config.locales)) ? V.config.locales : [];
     const regKeys = Object.keys(V.locales || {});
-    if (cfgList.length || regKeys.length) push(normalizeLocaleEntry(baseCode));
+    if (cfgList.length || regKeys.length) {
+      const base = cfgList.find(item => String(item?.code || item).toLowerCase() === baseCode.toLowerCase());
+      push(normalizeLocaleEntry(base || baseCode));
+    }
     cfgList.forEach(item => push(normalizeLocaleEntry(item)));
     regKeys.forEach(code => push(normalizeLocaleEntry(code)));
     return out;
@@ -1112,7 +1233,7 @@
       if (!el.isConnected || !meta || meta._lastLt === undefined) return;
       syncVideoClip(el, meta._lastLt, !el.paused);
     });
-    V._videoClips.add(el);
+    V._rt.videoClips.add(el);
     return el;
   }
 
@@ -1128,8 +1249,8 @@
     if (!el || !el._vclip) return;
     const meta = el._vclip;
     meta._lastLt = lt;
-    const usePlaying = playing === undefined ? Boolean(V._isPlaying) : Boolean(playing);
-    meta._syncedTick = V._renderTick || 0;
+    const usePlaying = playing === undefined ? Boolean(V._rt.isPlaying) : Boolean(playing);
+    meta._syncedTick = V._rt.renderTick || 0;
     const { target, endedClip } = resolveClipPlaybackTarget(el, meta, lt);
     meta.targetTime = target;
     if (typeof el.pause !== 'function') return;
@@ -1137,7 +1258,7 @@
   }
 
   function toggleBrowserVideoPlay(el, shouldPlay) {
-    if (shouldPlay && !V._isRecord) {
+    if (shouldPlay && !V._rt.isRecord) {
       if (!el.paused) return;
       const p = el.play();
       if (p && p.catch) p.catch(() => {});
@@ -1148,12 +1269,12 @@
 
   function syncBrowserVideoTime(el, meta, shouldPlay) {
     // 暂停与录制必须准确换帧；连续播放保留容差，避免反复打断解码。
-    const tol = shouldPlay && !V._isRecord ? 0.16 : 0.000001;
+    const tol = shouldPlay && !V._rt.isRecord ? 0.16 : 0.000001;
     const diff = Math.abs((el.currentTime || 0) - meta.targetTime);
     if (diff > tol && el.readyState >= 1) {
       try { el.currentTime = meta.targetTime; } catch {}
     }
-    el.playbackRate = meta.speed * (V._playbackRate || 1);
+    el.playbackRate = meta.speed * (V._rt.playbackRate || 1);
     toggleBrowserVideoPlay(el, shouldPlay);
   }
 
@@ -1211,6 +1332,8 @@
   }
 
   function resolveLineSpeech(line, speak, location) {
+    // 跨语种共用单语配音时，line.spoken 直接提供目标配音文本，绕开面向同语种的 speechText 校验。
+    if (typeof line.spoken === 'string' && line.spoken.trim()) return speak(line.spoken);
     const text = String(line.text ?? '');
     const override = line.speechText;
     if (override === undefined || override === text) return speak(text);
@@ -1225,10 +1348,10 @@
     return spoken;
   }
 
-  V._speechKey = text => String(text || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-  V._createSpeech = function (cfg = V.getCfg(), lang = V.getActiveLang()) {
-    const speak = compilePronunciation(cfg, lang);
-    return { speak, key: V._speechKey, line: (line, location) => resolveLineSpeech(line, speak, location) };
+  V._rt.speechKey = text => String(text || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  V._rt.factories.createSpeech = function (cfg = V.getCfg(), lang = V.getActiveLang()) {
+    const speak = compilePronunciation(cfg, cfg.voiceLang || lang);
+    return { speak, key: V._rt.speechKey, line: (line, location) => resolveLineSpeech(line, speak, location) };
   };
 })(globalThis.V = globalThis.V || {});
 
@@ -1266,7 +1389,7 @@
     return w;
   }
 
-  const normKey = V._speechKey;
+  const normKey = V._rt.speechKey;
 
   function findNth(haystack, needle, nth = 1) {
     if (!needle) return -1;
@@ -1280,12 +1403,12 @@
   }
 
   function recordAnchorError(entry) {
-    if (!Array.isArray(V.__anchorErrors)) return;
+    if (!Array.isArray(V._rt.anchorErrors)) return;
     const key = `${entry.scene}|${entry.lineIdx}|${entry.keyword}|${entry.reason}`;
-    if (!V.__anchorErrorKeys) V.__anchorErrorKeys = new Set();
-    if (V.__anchorErrorKeys.has(key)) return;
-    V.__anchorErrorKeys.add(key);
-    V.__anchorErrors.push(entry);
+    if (!V._rt.anchorErrorKeys) V._rt.anchorErrorKeys = new Set();
+    if (V._rt.anchorErrorKeys.has(key)) return;
+    V._rt.anchorErrorKeys.add(key);
+    V._rt.anchorErrors.push(entry);
   }
 
   function parseAnchorOpts(optsOrOffset) {
@@ -1341,6 +1464,13 @@
     if (typeof console !== 'undefined' && console.warn) console.warn(`[V.at] S${si}L${lineIdx}: ${msg}`);
   }
 
+  function resolveFallbackAnchor(cue, needle, nth, dur) {
+    const textEst = estimateCharAnchor(cue.text || '', needle, nth, dur);
+    if (textEst != null) return textEst;
+    if (cue.spoken) return estimateCharAnchor(cue.spoken, needle, nth, dur);
+    return null;
+  }
+
   function resolveAnchor(sc, si, lineIdx, keyword, optsOrOffset) {
     const cue = sc.cues[lineIdx];
     if (!cue) {
@@ -1355,9 +1485,9 @@
     const wb = words && words.length ? matchWordBoundary(words, needle, nth) : null;
     if (wb != null) return Math.max(0, cue.start + wb + offset);
 
-    const est = estimateCharAnchor(cue.text || '', needle, nth, cue.end - cue.start);
+    const est = resolveFallbackAnchor(cue, needle, nth, cue.end - cue.start);
     if (est == null) {
-      warnBrokenAnchor(si, sc, lineIdx, keyword, cue.text || '');
+      warnBrokenAnchor(si, sc, lineIdx, keyword, cue.spoken || cue.text || '');
       return Math.max(0, cue.start + offset);
     }
     return Math.max(0, cue.start + est + offset);
@@ -1370,7 +1500,7 @@
       at: (i, kw, opts) => resolveAnchor(sc, si, i, kw, opts),
       t: (key, fb, vars) => (V.t ? V.t(key, fb, vars, si) : (fb === undefined ? key : fb)),
       sfx: (type, vol) => (V.sfx ? V.sfx(type, vol) : false),
-      frame: V._frameRuntime ? V._frameRuntime.forScene(sc, si) : null,
+      frame: V._rt.frameRuntime ? V._rt.frameRuntime.forScene(sc, si) : null,
       dur: sc.duration,
       clock: 0,
       alive: 0,
@@ -1515,15 +1645,23 @@
     return (sc.id && scenes[sc.id]) || scenes[si] || null;
   }
 
-  function applyLocaleLine(lineObj, scLoc, li) {
-    if (!scLoc) return lineObj;
-    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
-    if (!rawOv && !scLoc.anchors) return lineObj;
+  function mergeLocalizedLine(lineObj, scLoc, rawOv) {
     const patch = typeof rawOv === 'string' ? { text: rawOv } : (rawOv || {});
     const mergedAnchors = Object.assign({}, lineObj.anchors || {}, scLoc.anchors || {}, patch.anchors || {});
     const merged = Object.assign({}, lineObj, patch, { anchors: mergedAnchors });
     if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'speechText')) delete merged.speechText;
+    // 多语种各自配音时清理基线 spoken；共用单语配音（sharedVoice）时保留原配音文本。
+    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'spoken') && !(V.isSharedVoice && V.isSharedVoice())) {
+      delete merged.spoken;
+    }
     return merged;
+  }
+
+  function applyLocaleLine(lineObj, scLoc, li) {
+    if (!scLoc) return lineObj;
+    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
+    if (!rawOv && !scLoc.anchors) return lineObj;
+    return mergeLocalizedLine(lineObj, scLoc, rawOv);
   }
 
   function buildCueEntry(lineObj, cueStart, cueEnd) {
@@ -1557,6 +1695,7 @@
   }
 
   function isLangBakedMatch(baked) {
+    if (V.isSharedVoice && V.isSharedVoice()) return true;
     const activeLang = typeof V.getActiveLang === 'function' ? V.getActiveLang() : '';
     if (baked.lang) {
       return activeLang ? baked.lang === activeLang : !(V.isSecondaryLocale && V.isSecondaryLocale(baked.lang));
@@ -1576,7 +1715,7 @@
   }
 
   function isBakedValid(baked) {
-    if (!baked || V.__ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
+    if (!baked || V._rt.ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
     if (!Number.isFinite(baked.duration) || baked.duration <= 0) return false;
     if (!Array.isArray(baked.scenes) || baked.scenes.length !== V.scenes.length) return false;
     return V.scenes.every((sc, idx) => isBakedSceneValid(sc, baked.scenes[idx]));
@@ -1586,7 +1725,7 @@
     const bCue = bSc ? bSc.cues[li] : null;
     if (bCue) return [bCue[0], bCue[1]];
     const vDur = voiceDurs[si] && voiceDurs[si][li];
-    const d = vDur || lineObj.dur || Math.max(1.2, weight(lineObj.text) / CPS);
+    const d = vDur || lineObj.dur || Math.max(1.2, weight(lineObj.spoken || lineObj.text) / CPS);
     return [lt, lt + d];
   }
 
@@ -1597,7 +1736,10 @@
 
   function shouldUseExactSubs(exactSubs, lineObj, lineWords) {
     if (!exactSubs || !exactSubs.length) return false;
-    if (!V.__ignoreBakedLayout) return true;
+    // 共用单语配音但切换译文字幕时，只有字幕文本匹配当前语种才直接复用 exactSubs，否则按外语词表切分译文。
+    if (!V._rt.ignoreBakedLayout) {
+      return (V.isSharedVoice && V.isSharedVoice()) ? isExactSubsTextMatch(exactSubs, lineObj.text) : true;
+    }
     if (lineWords && lineWords.length) return false;
     return isExactSubsTextMatch(exactSubs, lineObj.text);
   }
@@ -1665,11 +1807,11 @@
     sc.lines.forEach((lineObj, li) => {
       const [cueStart, cueEnd] = resolveCueTiming(bSc, voiceInfo.durs, si, li, lineObj, lt, pacing.CPS);
       const cue = buildCueEntry(lineObj, cueStart, cueEnd);
-      cue.spoken = V._speech.line(lineObj, `S${si}L${li}`);
+      cue.spoken = V._rt.speech.line(lineObj, `S${si}L${li}`);
       sc.cues.push(cue);
       const exactSubs = voiceInfo.subs[si] && voiceInfo.subs[si][li];
       const lineWords = voiceInfo.words[si] && voiceInfo.words[si][li];
-      appendLineSubCues(sc, lineObj, cueStart, cueEnd, exactSubs, lineWords, V._speech.speak);
+      appendLineSubCues(sc, lineObj, cueStart, cueEnd, exactSubs, lineWords, V._rt.speech.speak);
       lt = cueEnd + pacing.GAP + (lineObj.pause || 0);
     });
 
@@ -1714,10 +1856,64 @@
     return vv.segs.map(scSegs => (Array.isArray(scSegs) ? scSegs.map(normalizeLineSegs) : []));
   }
 
+  function resolveChapterTitle(ch, scLoc, si) {
+    const map = scLoc && scLoc.chapters;
+    const hit = map && ch.id ? map[ch.id] : null;
+    if (hit) return typeof hit === 'string' ? hit : (hit.title || ch.title);
+    return V.t ? V.t(ch.title, ch.title, null, si) : ch.title;
+  }
+
+  function collectSceneChapters(sc, si) {
+    const scLoc = getSceneLocaleOverride(sc, si);
+    const raw = typeof sc.chapters === 'function' ? sc.chapters(makeCtx(sc, si), sc, si) : sc.chapters;
+    if (!Array.isArray(raw) || !raw.length) {
+      return [{ id: sc.id || null, sceneIndex: si, title: sc.title, lt: 0, start: sc.start, pptAt: sc.pptAt, pptSkip: sc.pptSkip }];
+    }
+    return raw.map(ch => {
+      const lt = clamp(Number(ch && ch.at) || 0, 0, Math.max(0, sc.duration - 0.02));
+      return {
+        id: (ch && ch.id) || null,
+        sceneIndex: si,
+        title: resolveChapterTitle(ch || {}, scLoc, si),
+        lt,
+        start: sc.start + lt,
+        pptAt: ch && ch.pptAt,
+        pptSkip: Boolean(ch && ch.pptSkip),
+      };
+    });
+  }
+
+  function buildChaptersTable() {
+    const items = [];
+    V.scenes.forEach((sc, si) => items.push(...collectSceneChapters(sc, si)));
+    V.chapters = items.map((ch, idx) => {
+      const next = items[idx + 1];
+      const endT = next ? next.start : V.duration;
+      return { ...ch, index: idx, duration: Math.max(0.05, endT - ch.start) };
+    });
+  }
+
+  V.getChapters = function () {
+    if (Array.isArray(V.chapters) && V.chapters.length) return V.chapters;
+    return (V.scenes || []).map((sc, i) => ({
+      id: sc.id || null, index: i, sceneIndex: i, title: sc.title, start: sc.start || 0, duration: sc.duration || 0, lt: 0,
+    }));
+  };
+
+  V.chapterAt = function (t) {
+    const list = V.getChapters();
+    if (!list.length) return null;
+    const val = Number(t) || 0;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (val >= list[i].start - 0.005) return list[i];
+    }
+    return list[0];
+  };
+
   V.layout = function () {
     const cfg = V.getCfg();
     const pacing = getPacing(cfg);
-    V._speech = V._createSpeech(cfg);
+    V._rt.speech = V._rt.factories.createSpeech(cfg);
     const vv = (V.getActiveVoice ? V.getActiveVoice() : V.voice) || {};
     const voiceInfo = { durs: vv.durations || [], subs: resolveVoiceSubCues(vv), words: vv.words || [] };
     V.scenes.forEach((sc, si) => syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
@@ -1732,8 +1928,9 @@
 
     V.duration = useBaked && typeof baked.duration === 'number' ? baked.duration : Math.max(0.1, t);
     V.totalDuration = V.duration;
+    buildChaptersTable();
     collectGlKeyframes();
-    V.emit('onLayout', { duration: V.duration, scenes: V.scenes });
+    V.emit('onLayout', { duration: V.duration, scenes: V.scenes, chapters: V.chapters });
   };
 
   // 采样 30Hz 真实语音振幅包络（0..1），驱动数字人真口型与声波可视化
@@ -1894,7 +2091,7 @@
     if (typeof raw === 'function') {
       const ctx = sc.ctx || (sc.ctx = V.makeCtx(sc, si));
       ctx.dur = sc.duration;
-      ctx.frame = V._frameRuntime.forScene(sc, si);
+      ctx.frame = V._rt.frameRuntime.forScene(sc, si);
       if (frameCtx) {
         const { clock, alive, idle, playing, ended, pointer } = frameCtx;
         Object.assign(ctx, { clock, alive, idle, playing, ended, pointer, sceneClock: clock - sc.start });
@@ -1928,7 +2125,7 @@
   function updateLayers(sc, idx, lt, now, speaking) {
     if (!V.layers.length) return;
     const energy = V.getSceneEnergy(sc, idx, lt);
-    const clock = V._clock === undefined ? now : V._clock;
+    const clock = V._rt.clock === undefined ? now : V._rt.clock;
     for (const layer of V.layers) {
       if (!layer || !layer._mounted || typeof layer.update !== 'function') continue;
       const f = computeLayerFrame(layer, sc, idx, lt);
@@ -1938,7 +2135,7 @@
         lt,
         clock,
         alive: clock,
-        playing: Boolean(V._isPlaying),
+        playing: Boolean(V._rt.isPlaying),
         pointer: V.pointer,
         scene: sc,
         sceneIndex: idx,
@@ -1954,7 +2151,7 @@
     }
   }
 
-  V._layersRuntime = { mountLayers, updateLayers, resolveLayerState };
+  V._rt.layersRuntime = { mountLayers, updateLayers, resolveLayerState };
 })(globalThis.V = globalThis.V || {});
 
 /* core/07-checkpoints.js · 网页交互检查点（Interactive Checkpoints）：网页端驻留交互，录制态自动放行 */
@@ -2094,14 +2291,14 @@
 
   V.resume = function (val) {
     if (!activeCp) {
-      if (V._playerCtl) V._playerCtl.play();
+      if (V._rt.playerCtl) V._rt.playerCtl.play();
       return;
     }
     if (activeCp.id) V.checkpointState[activeCp.id] = val;
     const item = activeCp;
     closeCheckpointOverlay();
     if (typeof item.onResume === 'function') item.onResume(val, V);
-    if (V._playerCtl) V._playerCtl.play();
+    if (V._rt.playerCtl) V._rt.playerCtl.play();
   };
 
   function onSeek(targetT) {
@@ -2116,7 +2313,7 @@
     closeCheckpointOverlay();
   };
 
-  V._checkpointsRuntime = { checkSceneCheckpoints, syncRecordCheckpoints, closeCheckpointOverlay, onSeek };
+  V._rt.checkpointsRuntime = { checkSceneCheckpoints, syncRecordCheckpoints, closeCheckpointOverlay, onSeek };
 })(globalThis.V = globalThis.V || {});
 
 /* core/08-plugins.js - 内置可插拔扩展（交互实时微音效 V.sfx + 草稿 WebAudio 微音效 + ?dev 面板 + SSE 保位热重载） */
@@ -2205,8 +2402,8 @@
   }
 
   function computeEffectiveSfxVol(baseVol) {
-    if (V._isRecord || V._allMuted) return 0;
-    const master = V._masterVolume === undefined ? 1 : Number(V._masterVolume);
+    if (V._rt.isRecord || V._rt.allMuted) return 0;
+    const master = V._rt.masterVolume === undefined ? 1 : Number(V._rt.masterVolume);
     const cfgGain = resolveDraftSfxGain();
     if (master <= 0.001 || cfgGain <= 0) return 0;
     return clamp((Number.isFinite(baseVol) ? baseVol : 0.6) * master * cfgGain, 0, 1);
@@ -2217,7 +2414,7 @@
     const effVol = computeEffectiveSfxVol(parsed.vol);
     if (effVol <= 0.001) return false;
     const ok = parsed.src ? playUrlSfx(parsed.src, effVol) : playSynthTone(parsed.type, effVol);
-    if (ok) V._sfxCount = (V._sfxCount || 0) + 1;
+    if (ok) V._rt.sfxCount = (V._rt.sfxCount || 0) + 1;
     return ok;
   }
 
@@ -2275,7 +2472,7 @@
   }
 
   function connectLiveReload() {
-    if (typeof EventSource === 'undefined' || V._isRecord) return;
+    if (typeof EventSource === 'undefined' || V._rt.isRecord) return;
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
     try {
       const es = new EventSource('/__hmr');
@@ -2283,7 +2480,7 @@
         const msg = JSON.parse(ev.data || '{}');
         if (msg.type === 'css') { hotReloadStylesheets(); return; }
         if (msg.type === 'reload') {
-          try { sessionStorage.setItem('__video_hmr_t', String(V._now || 0)); } catch {}
+          try { sessionStorage.setItem('__video_hmr_t', String(V._rt.now || 0)); } catch {}
           location.reload();
         }
       };
@@ -2341,6 +2538,7 @@
     videoMode: ['M2 3.25h12a.75.75 0 0 1 .75.75v8a.75.75 0 0 1-.75.75H2a.75.75 0 0 1-.75-.75V4a.75.75 0 0 1 .75-.75z', 'M6.5 5.75 10.5 8l-4 2.25V5.75z'],
     chapCaret: ['M4.5 9.75 8 6.25l3.5 3.5'],
     rate: ['M2.6 11.5a6 6 0 1 1 10.8 0', 'M8 8.5 10.8 5.4', 'M6 12.5h4'],
+    lang: ['M8 2.25a5.75 5.75 0 1 0 0 11.5 5.75 5.75 0 1 0 0-11.5z', 'M2.5 8h11', 'M8 2.25c1.6 1.6 2.4 3.6 2.4 5.75S9.6 12.15 8 13.75', 'M8 2.25C6.4 3.85 5.6 5.85 5.6 8s.8 4.15 2.4 5.75'],
     subsOn: ['M2.25 3.5h11.5a.75.75 0 0 1 .75.75v7.5a.75.75 0 0 1-.75.75H2.25a.75.75 0 0 1-.75-.75v-7.5a.75.75 0 0 1 .75-.75z', 'M4.25 8.25h3', 'M9 8.25h2.75', 'M4.25 10.6h5.25'],
     subsOff: ['M2.25 3.5h11.5a.75.75 0 0 1 .75.75v7.5a.75.75 0 0 1-.75.75H2.25a.75.75 0 0 1-.75-.75v-7.5a.75.75 0 0 1 .75-.75z', 'M4.25 8.25h2', 'M2.25 2.25l11.5 11.5'],
     volumeOn: ['M2.5 6.25h2.3L8.25 3.5v9L4.8 9.75H2.5a.5.5 0 0 1-.5-.5v-2.5a.5.5 0 0 1 .5-.5z', 'M10.6 5.6a3.4 3.4 0 0 1 0 4.8', 'M12.6 3.8a6 6 0 0 1 0 8.4'],
@@ -2366,6 +2564,7 @@
     videoMode: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3zm3 1h2v1h2v2H8v1H6V6z"/>',
     chapCaret: '<path d="M7 5h2v2h2v2h2v2h-2V9H9V7H7v2H5v2H3V9h2V7h2V5z"/>',
     rate: '<rect x="4" y="2" width="8" height="2"/><rect x="2" y="4" width="2" height="7"/><rect x="12" y="4" width="2" height="7"/><rect x="3" y="11" width="2" height="2"/><rect x="11" y="11" width="2" height="2"/><rect x="7" y="8" width="2" height="3"/><rect x="9" y="6" width="2" height="2"/><rect x="6" y="13" width="4" height="1"/>',
+    lang: '<path d="M5 2h6v1h2v2h1v6h-1v2h-2v1H5v-1H3v-2H2V5h1V3h2V2zm0 2v3H4v2h1v3h2V9h2v3h2V9h1V7h-1V4H9v3H7V4H5z"/>',
     subsOn: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3zm1 2h3v1H4V7zm5 0h3v1H9V7zm-5 2h6v1H4V9z"/>',
     subsOff: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3z"/><rect x="2" y="2" width="2" height="2"/><rect x="4" y="4" width="2" height="2"/><rect x="6" y="6" width="2" height="2"/><rect x="8" y="8" width="2" height="2"/><rect x="10" y="10" width="2" height="2"/><rect x="12" y="12" width="2" height="2"/>',
     volumeOn: '<path d="M2 6h3V5h1V4h1V3h2v10H7v-1H6v-1H5v-1H2V6z"/><rect x="11" y="5" width="1" height="6"/><rect x="10" y="4" width="1" height="1"/><rect x="10" y="11" width="1" height="1"/><rect x="13" y="3" width="1" height="10"/><rect x="12" y="2" width="1" height="1"/><rect x="12" y="13" width="1" height="1"/>',
@@ -2400,8 +2599,9 @@
     return Object.assign({}, CTRL_ICONS, preset, u.icons || {}, V.customIcons || {});
   }
 
+  // 顶部进度条默认关闭，避免干扰大屏与全画幅叙事；需要时由项目显式传 ui.hud: true 开启
   function resolveHudFlag(u, cfg) {
-    return u.hud !== undefined ? Boolean(u.hud) : (!cfg || cfg.hud !== false);
+    return u.hud !== undefined ? Boolean(u.hud) : Boolean(cfg && cfg.hud);
   }
 
   function resolveChapterMarks(u, cfg) {
@@ -2496,11 +2696,11 @@
     const icons = getUiCfg(V.getCfg()).icons;
     return makeCtrlIcon(icons[nameOrSpec] || nameOrSpec);
   };
-  V._getUiCfg = getUiCfg;
-  V._makeCtrlIcon = makeCtrlIcon;
-  V._swapBtnIcon = swapBtnIcon;
-  V._fmtTime = fmtTime;
-  V._fmtRate = fmtRate;
+  V._rt.ui.getUiCfg = getUiCfg;
+  V._rt.ui.makeCtrlIcon = makeCtrlIcon;
+  V._rt.ui.swapBtnIcon = swapBtnIcon;
+  V._rt.ui.fmtTime = fmtTime;
+  V._rt.ui.fmtRate = fmtRate;
 })(globalThis.V = globalThis.V || {});
 
 /* core/10-subtitles.js · 字幕槽位挂载、多姿态布局避让与 30Hz 语音钩子 */
@@ -2520,10 +2720,10 @@
   let updateSubTick = 0;
   let sceneScopedSpec = false;
   let appliedSubSpec = null;
-  let subSize = 'medium', subAlign = 'left';
+  let subSize = 'medium', subAlign = 'center';
 
   function getSubCfg() {
-    const cfg = V.getCfg();
+    const cfg = V._cfgSnapshot();
     return Object.assign({}, cfg.subtitles || {}, V.subtitles || {});
   }
 
@@ -2571,11 +2771,11 @@
   }
 
   V.setSubLayout = function (spec) {
-    if (V._inSceneBuild) {
+    if (V._rt.inSceneBuild) {
       buildSubSpec = spec;
       sceneScopedSpec = true;
-    } else if (V._inSceneUpdate) {
-      updateSubTick = V._renderTick || 1;
+    } else if (V._rt.inSceneUpdate) {
+      updateSubTick = V._rt.renderTick || 1;
       sceneScopedSpec = true;
     } else {
       globalOverrideSpec = spec;
@@ -2621,7 +2821,7 @@
       applySubLayout(typeof spec === 'function' ? spec(lt, sc.ctx, sc) : spec);
       return;
     }
-    if (updateSubTick > 0 && updateSubTick !== (V._renderTick || 0)) {
+    if (updateSubTick > 0 && updateSubTick !== (V._rt.renderTick || 0)) {
       updateSubTick = 0;
       sceneScopedSpec = buildSubSpec != null;
       applySubLayout(buildSubSpec != null ? buildSubSpec : resolveDefaultSubSpec());
@@ -2647,14 +2847,14 @@
     const lineCue = activeCueIdx >= 0 ? sc.cues[activeCueIdx] : null;
     const info = {
       frame: V.getFrameState(),
-      t: now, clock, alive: clock, playing: Boolean(V._isPlaying), pointer: V.pointer,
+      t: now, clock, alive: clock, playing: Boolean(V._rt.isPlaying), pointer: V.pointer,
       lt, scene: sc, sceneIndex: idx, lineCue, speaking: Boolean(cue), energy: V.getSceneEnergy(sc, idx, lt),
     };
     fn(cue, info, { subs, lead: subLead, tail: subTail, speaker: subSpeaker, text: subText });
   }
 
   function pickPptCue(sc) {
-    const note = V._pptRuntime && V._pptRuntime.getCurrentNote ? V._pptRuntime.getCurrentNote() : '';
+    const note = V._rt.pptRuntime && V._rt.pptRuntime.getCurrentNote ? V._rt.pptRuntime.getCurrentNote() : '';
     const text = note || (sc.cues || []).filter(c => c && !c.pptSkip && c.text).map(c => c.text.trim()).join(' ');
     if (text) return { cue: { start: 0, end: sc.duration, text, speaker: null }, activeCueIdx: -1 };
     return { cue: null, activeCueIdx: -1 };
@@ -2689,7 +2889,7 @@
     return activeCueIdx;
   }
 
-  V._subtitlesRuntime = { bindSubElements, applySubLayout, resetSceneSubLayout, prepareVideoCue, updateSubs, getAppearance, setAppearance };
+  V._rt.subtitlesRuntime = { bindSubElements, applySubLayout, resetSceneSubLayout, prepareVideoCue, updateSubs, getAppearance, setAppearance };
 })(globalThis.V = globalThis.V || {});
 
 /* core/11-audio.js · 解说干声与背景音乐双轨独立加载、寻道防漂移同步与声音状态机 */
@@ -2709,6 +2909,7 @@
 
   function localizeFallbackMedia(src, key = 'audioSrc') {
     if (!src) return null;
+    if (V.isSharedVoice && V.isSharedVoice()) return src;
     const lang = typeof V.getActiveLang === 'function' ? V.getActiveLang() : '';
     const isSec = V.isSecondaryLocale ? V.isSecondaryLocale(lang) : false;
     if (!isSec || hasExplicitLocaleMedia(lang, key)) return src;
@@ -2839,7 +3040,7 @@
     });
   }
 
-  V._createAudioRuntime = function (hooks) {
+  V._rt.factories.createAudioRuntime = function (hooks) {
     const { params, isRecord } = hooks;
     let audio = null, bgmAudio = null, playbackRate = 1, bgmLoop = true, bgmIsBaked = false, bgmDuckDepth = 0;
     let volume = 1, restoreVolume = 1, bgmBaseVolume = 1;
@@ -2875,7 +3076,7 @@
     }
 
     function syncTrackVolumes() {
-      V._masterVolume = volume;
+      V._rt.masterVolume = volume;
       if (audio) { try { audio.volume = volume; } catch {} }
       if (bgmAudio) { try { bgmAudio.volume = computeEffectiveBgmVol(); } catch {} }
     }
@@ -3020,7 +3221,7 @@
 
     function emitAndSync() {
       const allOff = isAllMuted();
-      V._allMuted = allOff;
+      V._rt.allMuted = allOff;
       const voiceActive = Boolean(audio || !bgmAudio) && !allOff && voiceOn;
       if (audio) audio.muted = allOff || !voiceOn;
       syncBgmPlaybackNow();
@@ -3296,7 +3497,7 @@
       if (params.has('volume')) volume = clampUnitVolume(params.get('volume'), volume);
       if (params.has('muted')) muted = params.get('muted') !== '0' && params.get('muted') !== 'false';
       if (volume >= 0.1) restoreVolume = volume;
-      V._masterVolume = volume;
+      V._rt.masterVolume = volume;
     }
 
     function disposeAudioEl(el) {
@@ -3315,7 +3516,7 @@
       bgmDuckDepth = bgmSpec ? bgmSpec.duck : 0;
       bgmAudio = bgmSpec ? createBgmAudio(bgmSpec) : null;
       syncTrackVolumes();
-      V._allMuted = isAllMuted();
+      V._rt.allMuted = isAllMuted();
     }
 
     function initTracks(cfg, uiCfg, savedPrefs) {
@@ -3361,6 +3562,9 @@
       return {
         hasAudio: Boolean(audio),
         hasBgm: Boolean(bgmAudio),
+        rawMuted: muted,
+        rawVoiceOn: voiceOn,
+        rawBgmOn: bgmOn,
         audioBlocked,
         volume,
         muted: allOff,
@@ -3378,7 +3582,7 @@
     return {
       initTracks, reloadTracks, startPlayback, pausePlayback, seekTracks, setRate,
       setVolume, setBgm, setVoice, setMuted, toggleVoiceFromMenu, toggleBgmFromMenu,
-      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock,
+      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock, unlockBlockedAudio,
       isAllMuted, resolveSoundBtnSpec, canUseMasterClock,
       tickMasterClock, syncWithWallClock: keepBgmInSync,
       hasBgm: () => Boolean(bgmAudio), hasError: () => audioFailed, retry, getState, waitForStartup,
@@ -3395,14 +3599,18 @@
   let lastSavedKey = null;
   let boundPageHide = false;
 
-  function getStorageKey() {
+  function storageKeys() {
     const normPath = (location.pathname || '/').replace(/\/index\.html$/i, '/').replace(/\/+$/, '') || '/';
     const lang = V.getActiveLang ? V.getActiveLang() : '';
-    return 'hv:v1:' + normPath + (lang ? ':' + lang : '');
+    const prefix = 'hv:v1:' + normPath;
+    const base = V.getBaseLang();
+    // 只在 HTML 声明母语的旧课程首次启动时使用无后缀键。切回母语仍写此键，兼读旧的显式语种记录。
+    if (!V.config.lang && base && (!lang || lang.toLowerCase() === base.toLowerCase())) return [prefix, prefix + ':' + base];
+    return [prefix + (lang ? ':' + lang : '')];
   }
 
   function canPersist(uiCfg) {
-    return !V._isRecord && Boolean(uiCfg && uiCfg.persist !== false);
+    return !V._rt.isRecord && Boolean(uiCfg && uiCfg.persist !== false);
   }
 
   function canResume(uiCfg) {
@@ -3412,8 +3620,11 @@
   function readSaved(uiCfg) {
     if (!canPersist(uiCfg)) return null;
     try {
-      const raw = localStorage.getItem(getStorageKey());
-      return raw ? JSON.parse(raw) : null;
+      for (const key of storageKeys()) {
+        const raw = localStorage.getItem(key);
+        if (raw) return JSON.parse(raw);
+      }
+      return null;
     } catch {
       return null;
     }
@@ -3423,14 +3634,14 @@
     if (!canPersist(uiCfg)) return;
     try {
       const cur = readSaved(uiCfg) || {};
-      localStorage.setItem(getStorageKey(), JSON.stringify(Object.assign(cur, patch)));
+      localStorage.setItem(storageKeys()[0], JSON.stringify(Object.assign(cur, patch)));
     } catch {}
   }
 
   function clearSavedState() {
     lastSavedT = null;
     lastSavedKey = null;
-    try { localStorage.removeItem(getStorageKey()); } catch {}
+    try { storageKeys().forEach(key => localStorage.removeItem(key)); } catch {}
   }
 
   function resolveSavedResumeTime(params, uiCfg, duration) {
@@ -3449,10 +3660,10 @@
   }
 
   function flushProgress(curNow, isEnded) {
-    const uiCfg = V._getUiCfg ? V._getUiCfg(V.getCfg()) : null;
+    const uiCfg = V._rt.ui.getUiCfg ? V._rt.ui.getUiCfg(V.getCfg()) : null;
     if (!canResume(uiCfg) || !V.duration) return;
     const nextT = resolveProgressTimestamp(curNow, isEnded, uiCfg.resumeMinSec, V.duration);
-    const key = getStorageKey();
+    const [key] = storageKeys();
     if (nextT === null || (nextT === lastSavedT && key === lastSavedKey)) return;
     lastSavedT = nextT;
     lastSavedKey = key;
@@ -3460,20 +3671,20 @@
   }
 
   V.clearSavedState = clearSavedState;
-  V._prefsRuntime = { readSaved, writeSaved, clearSavedState, resolveSavedResumeTime, flushProgress };
+  V._rt.prefsRuntime = { readSaved, writeSaved, clearSavedState, resolveSavedResumeTime, flushProgress };
 
   V.use({
     id: 'builtin-prefs-resume',
     onStart(ctl) {
       if (ctl.isRecord || boundPageHide) return;
       boundPageHide = true;
-      addEventListener('pagehide', () => flushProgress(V._now || 0, false));
+      addEventListener('pagehide', () => flushProgress(V._rt.now || 0, false));
     },
     onRateChange(rate) {
-      writeSaved(V._getUiCfg(V.getCfg()), { rate });
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), { rate });
     },
     onSoundChange(st) {
-      writeSaved(V._getUiCfg(V.getCfg()), {
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), {
         volume: st.volume,
         muted: st.rawMuted,
         voice: st.rawVoiceOn,
@@ -3481,13 +3692,13 @@
       });
     },
     onSubsChange(subs) {
-      writeSaved(V._getUiCfg(V.getCfg()), { subs });
+      writeSaved(V._rt.ui.getUiCfg(V.getCfg()), { subs });
     },
     onEnded() {
-      const uiCfg = V._getUiCfg(V.getCfg());
+      const uiCfg = V._rt.ui.getUiCfg(V.getCfg());
       if (!canResume(uiCfg)) return;
       lastSavedT = 0;
-      lastSavedKey = getStorageKey();
+      lastSavedKey = storageKeys()[0];
       writeSaved(uiCfg, { t: 0 });
     },
     onRender(st) {
@@ -3552,10 +3763,32 @@
     });
   }
 
+  function resolveChapterPptFrames(sc, si) {
+    const chaps = (V.getChapters ? V.getChapters() : []).filter(c => c.sceneIndex === si && !c.pptSkip);
+    if (!chaps.length) return null;
+    const maxLt = Math.max(0.06, sc.duration - 0.05);
+    return chaps.map(ch => {
+      const endLt = ch.lt + Math.max(0.1, ch.duration);
+      const rawLt = typeof ch.pptAt === 'number' ? ch.pptAt : endLt - 0.12;
+      const lt = clamp(rawLt, ch.lt + 0.02, maxLt);
+      return {
+        lt,
+        chapterIndex: ch.index,
+        cueStart: sc.start + ch.lt,
+        cueEnd: sc.start + endLt,
+        text: joinKeptCues(sc.cues, ch.lt - 0.05, endLt),
+      };
+    });
+  }
+
   function resolveScenePages(sc, si) {
     if (sc && (sc.pptFrames !== undefined || sc.pptSteps !== undefined)) {
       const custom = resolveCustomFrames(sc, si);
       if (custom) return custom;
+    }
+    if (sc && sc.chapters) {
+      const chapPages = resolveChapterPptFrames(sc, si);
+      if (chapPages) return chapPages;
     }
     return resolveSceneSettledStep(sc);
   }
@@ -3566,10 +3799,12 @@
       if (!sc || sc.pptSkip) return;
       const steps = resolveScenePages(sc, si);
       steps.forEach((st, idx) => {
+        const ch = st.chapterIndex != null ? { index: st.chapterIndex } : (V.chapterAt ? V.chapterAt(sc.start + st.lt) : null);
         pages.push({
           index: pages.length,
           pageNo: pages.length + 1,
           sceneIndex: si,
+          chapterIndex: ch ? ch.index : si,
           stepInScene: idx,
           sceneSteps: steps.length,
           lt: st.lt,
@@ -3601,9 +3836,9 @@
     return false;
   }
 
-  V._createPptRuntime = function (deps) {
+  V._rt.factories.createPptRuntime = function (deps) {
     const {
-      params, renderAt, uiText, makeCtrlIcon, switchMode,
+      params, renderAt, uiText, makeCtrlIcon, switchMode, stageInput, selectChapter,
       renderCustomControls, setOpenMenu, toggleOsFull, fallbackWebFull, exitWebFullIfActive, bindMenuAutoClose,
     } = deps;
 
@@ -3679,10 +3914,12 @@
         refs.pageNum.textContent = `${pageIdx + 1} / ${pages.length}`;
         refs.pageNum.setAttribute('aria-label', uiText('pptPageBadge', { cur: pageIdx + 1, total: pages.length }));
       }
-      const sc = V.scenes[p.sceneIndex];
-      if (refs.chapLabel && sc) refs.chapLabel.textContent = `${String(p.sceneIndex + 1).padStart(2, '0')} ${sc.title}`;
-      refs.chapItems.forEach(({ item, sceneIndex }) => toggle(item, 'on', sceneIndex === p.sceneIndex));
-      V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
+      const chaps = V.getChapters ? V.getChapters() : [];
+      const curCi = p.chapterIndex != null ? p.chapterIndex : p.sceneIndex;
+      const ch = chaps[curCi] || V.scenes[p.sceneIndex];
+      if (refs.chapLabel && ch) refs.chapLabel.textContent = `${String(curCi + 1).padStart(2, '0')} ${ch.title}`;
+      refs.chapItems.forEach(({ item, chapterIndex }) => toggle(item, 'on', chapterIndex === curCi));
+      if (barEl) V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
     }
 
     function goToPage(targetIdx, opts = {}) {
@@ -3708,12 +3945,13 @@
     function jumpSceneDelta(delta) {
       const p = pages[pageIdx];
       if (!p) return;
-      const scenes = V.scenes || [];
-      let nextSi = p.sceneIndex + delta;
-      while (nextSi >= 0 && nextSi < scenes.length) {
-        const idx = pages.findIndex(item => item.sceneIndex === nextSi);
+      const chaps = V.getChapters ? V.getChapters() : [];
+      const curCi = p.chapterIndex != null ? p.chapterIndex : p.sceneIndex;
+      let nextCi = curCi + delta;
+      while (nextCi >= 0 && nextCi < chaps.length) {
+        const idx = pages.findIndex(item => (item.chapterIndex != null ? item.chapterIndex === nextCi : item.sceneIndex === nextCi));
         if (idx >= 0) { goToPage(idx); return; }
-        nextSi += delta;
+        nextCi += delta;
       }
     }
 
@@ -3728,15 +3966,16 @@
       if (!list || !trig) return;
       list.innerHTML = '';
       refs.chapItems = [];
-      (V.scenes || []).forEach((sc, si) => {
-        if (!sc || sc.pptSkip) return;
-        const firstIdx = pages.findIndex(p => p.sceneIndex === si);
+      const chaps = V.getChapters ? V.getChapters() : [];
+      chaps.forEach((ch, ci) => {
+        if (!ch || ch.pptSkip) return;
+        const firstIdx = pages.findIndex(p => (p.chapterIndex != null ? p.chapterIndex === ci : p.sceneIndex === ch.sceneIndex));
         if (firstIdx < 0) return;
         const pageTag = uiText('pptChapPage', { p: firstIdx + 1 });
-        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(si + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, pageTag));
-        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); goToPage(firstIdx); };
+        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(ci + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, ch.title), h('small', null, pageTag));
+        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); selectChapter(ci); };
         list.appendChild(item);
-        refs.chapItems.push({ item, sceneIndex: si });
+        refs.chapItems.push({ item, chapterIndex: ci, sceneIndex: ch.sceneIndex });
       });
       trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
     }
@@ -3766,6 +4005,10 @@
         nav,
         h('div', { class: 'ppt-spacer' }),
         ...renderCustomControls('right', uiCfg),
+        h('div', { class: 'lang-wrap', hidden: true },
+          h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn lang-trigger', 'data-act': 'lang', 'aria-expanded': 'false' },
+            makeCtrlIcon(uiCfg.icons.lang)),
+          h('div', { class: 'lang-menu' })),
         h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'to-video', title: toVideoLabel, 'aria-label': toVideoLabel }, makeCtrlIcon(uiCfg.icons.videoMode)),
         webBtn,
         h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'full', title: fullLabel, 'aria-label': fullLabel }, makeCtrlIcon(uiCfg.icons.fullEnter)));
@@ -3846,14 +4089,10 @@
       if (refs.prev) refs.prev.onclick = e => { e.stopPropagation(); stepBy(-1); };
       if (refs.next) refs.next.onclick = e => { e.stopPropagation(); stepBy(1); };
       if (refs.toVideo && switchMode) {
-        refs.toVideo.onclick = e => {
-          e.stopPropagation();
-          const cur = pages[pageIdx];
-          switchMode(false, cur ? cur.sceneIndex : 0);
-        };
+        refs.toVideo.onclick = e => { e.stopPropagation(); switchMode(); };
       }
       const vp = document.getElementById('viewport');
-      if (vp) {
+      if (vp && stageInput('pptWheel')) {
         vp.addEventListener('wheel', e => {
           if (e.defaultPrevented) return;
           if (Math.abs(e.deltaY) < 8 || shouldAllowNativeWheel(e.target, vp, e.deltaY)) return;
@@ -3864,11 +4103,12 @@
           stepBy(e.deltaY > 0 ? 1 : -1);
         }, { passive: false });
       }
-      document.addEventListener('keydown', e => handlePptKeyDown(bar, e));
+      if (stageInput('shortcuts')) document.addEventListener('keydown', e => handlePptKeyDown(bar, e));
     }
 
     function init(bar) {
       barEl = bar;
+      if (!bar) { bindInputs(null); return; }
       refs.prev = bar.querySelector('[data-ppt-act="prev"]');
       refs.next = bar.querySelector('[data-ppt-act="next"]');
       refs.pageNum = bar.querySelector('.ppt-page-num');
@@ -4089,7 +4329,7 @@
   };
 
   V.getFrameState = () => current;
-  V._frameRuntime = { begin, forScene, prepare, report,
+  V._rt.frameRuntime = { begin, forScene, prepare, report,
     prepareStartup() {
       return Promise.all(Array.from(sources.values(), source => source.prepareStartup?.()));
     },
@@ -4137,7 +4377,7 @@
         lifetime.abort();
       };
     });
-    const work = Promise.resolve(V._loading?.waitForPaint?.()).then(() => {
+    const work = Promise.resolve(V._rt.loading?.waitForPaint?.()).then(() => {
       if (lifetime.signal.aborted) throw aborted();
       timer = setTimeout(expire, waitMs);
       return definition.initialize?.({ signal: lifetime.signal, mode: V.environment.mode });
@@ -4176,7 +4416,7 @@
         if (cause?.name === 'AbortError') throw cause;
         throw new Error(`Frame source "${definition.id}" failed during initialization: ${cause?.message ?? String(cause)}`, { cause });
       });
-      initialized.catch(error => { if (!disposed) V._frameRuntime.report(error); });
+      initialized.catch(error => { if (!disposed) V._rt.frameRuntime.report(error); });
       return initialized;
     }
 
@@ -4545,7 +4785,7 @@
         const k = clamp(blend);
         const target = Object.assign({}, docked, overrides);
         if (options.resolve) return options.resolve(k, target, frame);
-        const align = V.pptMode ? 'center' : (V._subtitlesRuntime?.getAppearance().align || 'left');
+        const align = V.pptMode ? 'center' : (V._rt.subtitlesRuntime?.getAppearance().align || 'left');
         if (k <= 0.001) return { pos: align };
         if (align === 'center') {
           const limit = typeof target.maxWidth === 'number' ? `${target.maxWidth}px` : target.maxWidth;
@@ -4803,7 +5043,7 @@
     function cleanupRenderer() {
       if (!cleanup) {
         cleanup = Promise.resolve().then(() => renderer.dispose?.(context()));
-        cleanup.catch(error => V._frameRuntime.report(error, current?.frame));
+        cleanup.catch(error => V._rt.frameRuntime.report(error, current?.frame));
       }
       return cleanup;
     }
@@ -4891,242 +5131,2123 @@
   };
 })(globalThis.V = globalThis.V || {});
 
-/* core/13-player.js · 舞台挂载、紧凑全图标控制栏、PotPlayer 热区速隐、实时进度浮窗、OSD 轻提示与 V.boot 启动器 */
+/* 按能力提供稳定的只读快照。播放器各模块仍然持有自己的运行状态。 */
+(function (V) {
+  function freezeData(value) {
+    if (!value || typeof value !== 'object' || Object.isFrozen(value)) return value;
+    Object.values(value).forEach(freezeData);
+    return Object.freeze(value);
+  }
+
+  function sameFields(a, b) {
+    return a && Object.keys(b).every(key => Object.is(a[key], b[key]));
+  }
+
+  V._rt.factories.freezePlayerData = freezeData;
+  V._rt.factories.createPlayerCapabilities = function (definitions) {
+    const topics = new Map();
+    const capabilities = {};
+    const pending = new Set();
+    let scheduled = false;
+
+    for (const [name, { read, commands }] of Object.entries(definitions)) {
+      const listeners = new Set();
+      let snapshot, published;
+      function getSnapshot() {
+        const next = read();
+        if (!sameFields(snapshot, next)) snapshot = freezeData(next);
+        return snapshot;
+      }
+      function subscribe(listener) {
+        if (typeof listener !== 'function') throw new TypeError('Expected a listener');
+        if (!listeners.size) published = getSnapshot();
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      }
+      function notify() {
+        const next = getSnapshot();
+        if (Object.is(next, published)) return;
+        published = next;
+        for (const fn of [...listeners]) {
+          try { fn(next); } catch (error) { console.error(error); }
+        }
+      }
+      topics.set(name, { listeners, notify });
+      capabilities[name] = Object.freeze({ ...commands, getSnapshot, subscribe });
+    }
+
+    function flush() {
+      scheduled = false;
+      const changes = [...pending];
+      pending.clear();
+      for (const topic of changes) if (topic.listeners.size) topic.notify();
+    }
+    function changed(...names) {
+      for (const name of names) {
+        const topic = topics.get(name);
+        if (topic.listeners.size) pending.add(topic);
+      }
+      // 一次跳转或切语言可能同时修改多个模块，在本轮同步操作提交后再通知宿主。
+      if (!scheduled && pending.size) {
+        scheduled = true;
+        queueMicrotask(flush);
+      }
+    }
+    return { capabilities: Object.freeze(capabilities), changed };
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* 发布物从课程页面的 alternate 声明发现，内置底栏与宿主共享同一个离线任务。 */
+(function (V) {
+  V._rt.factories.createPlayerDownloads = function (loadLibrary, changed) {
+    let items = [];
+    let active = null, status = 'idle', percent = 0, error = null;
+
+    function languageRank(link, lang) {
+      const candidate = link.hreflang.toLowerCase();
+      if (!candidate || candidate === 'x-default') return 1;
+      // 例如 zh-Hant-HK 可回退到 zh-Hant、zh，再回退到通用文件。
+      return candidate === lang || lang.startsWith(candidate + '-') ? 1 + candidate.length : 0;
+    }
+    function discover(cfg) {
+      const best = new Map();
+      const lang = (V.getActiveLang() || V.getBaseLang()).toLowerCase();
+      for (const link of document.querySelectorAll('link[rel~="alternate"][href]')) {
+        const id = resourceId(link);
+        const rank = languageRank(link, lang);
+        if (id && rank > (best.get(id)?.rank || 0)) best.set(id, { rank, href: link.href });
+      }
+      items = ['image', 'editable', 'offline'].filter(id => best.has(id)).map(id => {
+        const key = { image: 'downloadPptxImage', editable: 'downloadPptxEditable', offline: 'downloadOfflinePack' }[id];
+        const filename = id === 'offline' ? null : (cfg.id || 'presentation') + (id === 'editable' ? '-editable' : '') + '.pptx';
+        return { id, label: V.uiStr(key), href: best.get(id).href, filename };
+      });
+    }
+    function resourceId(link) {
+      if (V.environment.isRecord) return null;
+      if (link.hasAttribute('data-offline-pack')) return location.protocol === 'file:' ? null : 'offline';
+      if (!V.pptMode || link.type !== 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return null;
+      return link.dataset.pptxMode || 'image';
+    }
+    async function start(id) {
+      const item = items.find(entry => entry.id === id);
+      if (!item) throw new RangeError('Unavailable download: ' + id);
+      if (id !== 'offline') {
+        const anchor = document.createElement('a');
+        anchor.href = item.href;
+        anchor.download = item.filename;
+        anchor.click();
+        return;
+      }
+      if (active) throw new DOMException('Download in progress', 'InvalidStateError');
+      active = new AbortController();
+      const signal = active.signal;
+      status = 'running';
+      percent = 0;
+      error = null;
+      changed();
+      try {
+        const lib = await loadLibrary();
+        signal.throwIfAborted();
+        await lib.downloadOfflinePack(item.href, { signal, onProgress(p) { percent = p.percent; changed(); } });
+        status = 'done';
+        percent = 100;
+      } catch (cause) {
+        status = signal.aborted ? 'cancelled' : 'failed';
+        if (!signal.aborted) error = String(cause.message || cause);
+        throw cause;
+      } finally {
+        active = null;
+        changed();
+      }
+    }
+    return { discover, read: () => ({ items, status, percent, error }), start, cancel: () => active?.abort() };
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13a-player-assets.js · 舞台音视频、CSS 背景图、Web 字体与首帧资源就绪等待 */
+(function (V) {
+  V._rt.factories.createPlayerAssets = function (ctx) {
+    const { S, RECORD } = ctx;
+    const rt = V._rt;
+
+    function waitVideoReady(vid, minimum, timeoutMs, signal) {
+      return new Promise(resolve => {
+        if (vid.error) { resolve(false); return; }
+        const isReady = () => vid.readyState >= minimum && !vid.seeking;
+        if (isReady()) { resolve(true); return; }
+        const events = ['loadedmetadata', 'loadeddata', 'canplay', 'seeked'];
+        const done = ok => {
+          clearTimeout(timer);
+          events.forEach(event => vid.removeEventListener(event, onReady));
+          vid.removeEventListener('error', onError, true);
+          signal.removeEventListener('abort', onAbort);
+          resolve(ok);
+        };
+        const onReady = () => { if (isReady()) done(true); };
+        const onAbort = () => done(false);
+        const onError = event => {
+          if (event.target === vid) done(false);
+          else queueMicrotask(() => { if (vid.networkState === vid.NETWORK_NO_SOURCE) done(false); });
+        };
+        const timer = setTimeout(() => done(false), timeoutMs);
+        events.forEach(event => vid.addEventListener(event, onReady));
+        vid.addEventListener('error', onError, true);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) done(false);
+      });
+    }
+
+    function videoFrameError(vid, phase) {
+      const src = vid.currentSrc || vid.src;
+      const detail = vid.error ? (vid.error.message || `media error ${vid.error.code}`) : 'Media did not become ready for seeking';
+      return new Error(`Cannot prepare embedded video "${src}" (${phase}, currentTime=${vid.currentTime.toFixed(3)}): ${detail}`);
+    }
+
+    function resolveLoadedVideoTime(vid, targetSec) {
+      const duration = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
+      if (!duration) return targetSec;
+      const target = vid._vclip.loop ? targetSec % duration : Math.min(targetSec, duration - 0.01);
+      return Math.max(0, target);
+    }
+
+    function assertAssetRequestActive(signal) {
+      if (signal.aborted) throw new DOMException('Frame superseded', 'AbortError');
+    }
+
+    async function seekVideoElementAsync(vid, targetSec, signal, startup = false) {
+      const strict = RECORD || startup;
+      const metadataReady = await waitVideoReady(vid, 1, strict ? 15000 : 2000, signal);
+      assertAssetRequestActive(signal);
+      if (!metadataReady) {
+        if (strict) throw videoFrameError(vid, 'metadata');
+        return;
+      }
+      // 元数据可能晚于场景更新到达，按真实片长重新计算末帧或循环位置。
+      targetSec = resolveLoadedVideoTime(vid, targetSec);
+      vid._vclip.targetTime = targetSec;
+      if (Math.abs((vid.currentTime || 0) - targetSec) > 0.000001 || vid.seeking) {
+        try { vid.currentTime = targetSec; } catch (err) {
+          if (strict) throw err;
+          return;
+        }
+      }
+      const frameReady = await waitVideoReady(vid, 2, strict ? 15000 : 1500, signal);
+      assertAssetRequestActive(signal);
+      const atTarget = frameReady && Math.abs(vid.currentTime - targetSec) <= 0.000001;
+      if (strict && !atTarget) throw videoFrameError(vid, `frame at ${targetSec.toFixed(3)}s`);
+    }
+
+    function unescapeCssImageUrl(value) {
+      return value.replace(/\\([0-9a-f]{1,6}\s?|.)/gi, (_match, escaped) => {
+        return /^[0-9a-f]/i.test(escaped) ? String.fromCodePoint(parseInt(escaped, 16) || 0xfffd) : escaped;
+      });
+    }
+
+    function collectCssImageUrls(style, sources, startup) {
+      const images = [style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage, style.content];
+      for (const image of images) {
+        if (!image || (startup && /image-set\(/i.test(image))) continue;
+        for (const match of image.matchAll(/url\("((?:\\.|[^"\\])*)"\)/g)) {
+          const src = unescapeCssImageUrl(match[1]);
+          if (!startup || (src && !src.startsWith('#') && !src.startsWith(location.href.split('#')[0] + '#'))) sources.add(src);
+        }
+      }
+    }
+
+    function imageLoadError(src, cause) {
+      return new Error(`Cannot decode startup image "${src}"`, { cause });
+    }
+
+    function decodeImageUrl(src, required) {
+      if (!S.cssImageDecodes.has(src)) {
+        const image = new Image();
+        image.src = src;
+        S.cssImageDecodes.set(src, image.decode().then(() => null, cause => imageLoadError(src, cause)));
+      }
+      const result = S.cssImageDecodes.get(src);
+      return required ? result.then(error => { if (error) throw error; }) : result;
+    }
+
+    function cssMayUseImages(text) {
+      const imageText = text.replace(/attr\(\s*[-\w]+\s*\)/gi, '');
+      return /(?:url|image-set|attr)\s*\(/i.test(imageText) || text.includes('\\') || text.includes('/*');
+    }
+
+    function stylesheetMayUseImages(sheet) {
+      try {
+        return Array.from(sheet.cssRules).some(rule => rule.type !== 5 && cssMayUseImages(rule.cssText));
+      } catch { return true; }
+    }
+
+    function stageMayUseCssImages() {
+      const stage = S.stage;
+      const roots = stage.shadowRoot ? [document, stage.shadowRoot] : [document];
+      for (let el = stage; el; el = el.parentElement) {
+        if (cssMayUseImages(el.style.cssText)) return true;
+      }
+      while (roots.length) {
+        const root = roots.pop();
+        const sheets = [...root.styleSheets, ...(root.adoptedStyleSheets || [])];
+        if (sheets.some(stylesheetMayUseImages)) return true;
+        const elements = root === document ? stage.querySelectorAll('*') : root.querySelectorAll('*');
+        for (const el of elements) {
+          if (cssMayUseImages(el.style.cssText)) return true;
+          if (el.shadowRoot) roots.push(el.shadowRoot);
+        }
+      }
+      return false;
+    }
+
+    function collectElementCssImages(el, style, sources, startup) {
+      if (style.visibility === 'visible' && style.display !== 'contents') collectCssImageUrls(style, sources, startup);
+      for (const pseudo of ['::before', '::after']) {
+        const computed = getComputedStyle(el, pseudo);
+        if (computed.content === 'none' || computed.content === 'normal' || computed.display === 'none' ||
+            computed.visibility !== 'visible' || (startup && computed.opacity === '0')) continue;
+        collectCssImageUrls(computed, sources, startup);
+      }
+    }
+
+    function waitCssImages(startup = false) {
+      // 没有 CSS 图片来源时，避免逐帧读取每个元素及其伪元素的计算样式。
+      if (!stageMayUseCssImages()) return Promise.resolve();
+      const sources = new Set();
+      const pending = [S.stage];
+      while (pending.length) {
+        const el = pending.pop();
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || (startup && skipStartupSubtree(el, style))) continue;
+        pending.push(...el.children);
+        if (el.shadowRoot) pending.push(...el.shadowRoot.children);
+        collectElementCssImages(el, style, sources, startup);
+      }
+      return Promise.all(Array.from(sources, src => decodeImageUrl(src, startup)));
+    }
+
+    function collectImageDecodes(root, tasks) {
+      for (const img of root.querySelectorAll('img, image')) {
+        if (!(img._decoded && img.complete) && typeof img.decode === 'function') {
+          tasks.push(img.decode().then(() => { img._decoded = true; }).catch(() => {}));
+        }
+      }
+      if (root.shadowRoot) collectImageDecodes(root.shadowRoot, tasks);
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) collectImageDecodes(el.shadowRoot, tasks);
+      }
+    }
+
+    function skipStartupSubtree(el, style) {
+      return el.hasAttribute('data-video-optional') || style.opacity === '0' || style.contentVisibility === 'hidden';
+    }
+
+    function visibleStartupMedia(el) {
+      if (getComputedStyle(el).visibility !== 'visible') return false;
+      for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
+        const style = getComputedStyle(node);
+        if (style.display === 'none' || skipStartupSubtree(node, style)) return false;
+        if (node === S.stage) return true;
+      }
+      return false;
+    }
+
+    function startupImage(img) {
+      if (img.localName === 'image') {
+        const src = img.href?.baseVal;
+        if (src) return decodeImageUrl(new URL(src, img.baseURI).href, true);
+        return;
+      }
+      if (!(img.currentSrc || img.getAttribute('src') || img.srcset || img.parentElement?.querySelector('source[srcset]'))) return;
+      if (img.loading === 'lazy') img.loading = 'eager';
+      return img.decode().catch(cause => { throw imageLoadError(img.currentSrc || img.src || img.srcset, cause); });
+    }
+
+    async function startupVideo(vid, signal) {
+      if (!(vid.currentSrc || vid.getAttribute('src') || vid.srcObject || vid.querySelector('source[src]'))) {
+        if (vid.poster) await decodeImageUrl(vid.poster, true);
+        return;
+      }
+      vid.preload = 'auto';
+      if (vid._vclip) return seekVideoElementAsync(vid, vid._vclip.targetTime, signal, true);
+      const ready = await waitVideoReady(vid, 2, 30000, signal);
+      assertAssetRequestActive(signal);
+      if (!ready) throw videoFrameError(vid, 'startup frame');
+    }
+
+    function collectStartupMedia(root, tasks, signal) {
+      for (const el of root.querySelectorAll('img, image, video')) {
+        if (visibleStartupMedia(el)) tasks.push(el.localName === 'video' ? startupVideo(el, signal) : startupImage(el));
+      }
+      if (root.shadowRoot) collectStartupMedia(root.shadowRoot, tasks, signal);
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) collectStartupMedia(el.shadowRoot, tasks, signal);
+      }
+    }
+
+    async function waitStageAssets(signal, startup) {
+      if (!S.stage) return;
+      const tasks = [waitCssImages(startup)];
+      if (startup) {
+        collectStartupMedia(S.stage, tasks, signal);
+        return Promise.all([...tasks, document.fonts?.ready]);
+      }
+      collectImageDecodes(S.stage, tasks);
+      for (const clip of rt.videoClips) {
+        if (clip.isConnected && clip._vclip) tasks.push(seekVideoElementAsync(clip, clip._vclip.targetTime, signal));
+      }
+      if (tasks.length) await Promise.all(tasks);
+    }
+
+    async function waitFrameAssets(frame, startup = false) {
+      const signal = rt.frameRuntime.signal(frame);
+      const assets = new AbortController();
+      let timer, cancel;
+      const stopped = new Promise((_, reject) => {
+        cancel = () => {
+          reject(new DOMException('Frame superseded', 'AbortError'));
+          assets.abort();
+        };
+        signal.addEventListener('abort', cancel, { once: true });
+        timer = setTimeout(() => {
+          reject(new Error('Stage asset preparation timed out after 30000ms'));
+          assets.abort();
+        }, 30000);
+        if (signal.aborted) cancel();
+      });
+      try { await Promise.race([waitStageAssets(assets.signal, startup), stopped]); }
+      finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        assets.abort();
+      }
+    }
+
+    return { waitFrameAssets };
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13b-player-locale.js · 运行时多语种资源按需加载、逻辑进度映射与无损热切换 */
+(function (V) {
+  V._rt.factories.createPlayerLocale = function (ctx) {
+    const { S, fn, ui, sandboxState, RECORD, uiText, changed } = ctx;
+    const { clamp } = V.u;
+    const rt = V._rt;
+    const getUiCfg = rt.ui.getUiCfg;
+
+    function loadOptionalScript(src) {
+      return new Promise(resolve => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = () => resolve(true);
+        s.onerror = () => { s.remove(); resolve(false); };
+        document.head.appendChild(s);
+      });
+    }
+
+    function clearStaleVoiceIfNeeded() {
+      if (V.voice && V.isVoiceLocaleMatch && !V.isVoiceLocaleMatch(V.voice)) {
+        V.voice = null;
+      }
+    }
+
+    function hasLocaleResources(lang) {
+      if (!lang || (V.isSecondaryLocale && !V.isSecondaryLocale(lang))) return true;
+      if (V.locales && V.locales[lang]) return true;
+      if (V.voices && V.voices[lang]) return true;
+      return Boolean(V.voice && V.voice.lang === lang);
+    }
+
+    function finalizeLocaleFallback(lang, fallbackLang) {
+      if (hasLocaleResources(lang)) {
+        clearStaleVoiceIfNeeded();
+        return true;
+      }
+      const fb = fallbackLang !== undefined ? fallbackLang : ((V.getBaseLang && V.getBaseLang()) || '');
+      rt.langOverridden = true;
+      rt.activeLang = fb;
+      if (V.activateCachedVoice) V.activateCachedVoice(fb);
+      return false;
+    }
+
+    function shouldProbeLocalePack(lang) {
+      if (!lang || V.locales[lang]) return false;
+      if (V.isSecondaryLocale && V.isSecondaryLocale(lang)) return true;
+      const base = V.getBaseLang ? V.getBaseLang() : '';
+      return Boolean(!base || lang.toLowerCase() !== base.toLowerCase());
+    }
+
+    async function loadBootLocaleTimings(cfg, lang) {
+      if (V.isSharedVoice && V.isSharedVoice()) return;
+      if (!lang || (V.isSecondaryLocale && !V.isSecondaryLocale(lang))) return;
+      const baseTimings = cfg.timingsScript || 'assets/voice/timings.js';
+      const langTimings = baseTimings.replace(/\.js$/i, `.${lang}.js`);
+      if (langTimings === baseTimings) return;
+      const ok = await loadOptionalScript(langTimings);
+      if (ok && V.captureVoice) V.captureVoice(V.voice);
+      else finalizeLocaleFallback(lang);
+    }
+
+    async function ensureDynamicBootAssets() {
+      if (V.captureVoice && V.voice) V.captureVoice(V.voice);
+      const cfg = V.getCfg();
+      if (V.scenes.length === 0 && Array.isArray(cfg.sceneScripts)) {
+        for (const rel of cfg.sceneScripts) await loadOptionalScript(rel);
+      }
+      const lang = V.getActiveLang();
+      if (shouldProbeLocalePack(lang)) await loadOptionalScript(`locales/${lang}.js`);
+      await loadBootLocaleTimings(cfg, lang);
+    }
+
+    function captureCuePos(cues, lt, scDur) {
+      const last = cues[cues.length - 1];
+      if (lt > last.end) {
+        return { mode: 'tail', li: cues.length - 1, frac: clamp((lt - last.end) / Math.max(0.05, scDur - last.end), 0, 1) };
+      }
+      const li = Math.max(0, cues.findIndex(c => lt <= c.end));
+      const c = cues[li];
+      if (lt < c.start) {
+        const prevEnd = li > 0 ? cues[li - 1].end : 0;
+        return { mode: 'gap', li, frac: clamp((lt - prevEnd) / Math.max(0.05, c.start - prevEnd), 0, 1) };
+      }
+      return { mode: 'cue', li, frac: clamp((lt - c.start) / Math.max(0.05, c.end - c.start), 0, 1) };
+    }
+
+    function captureLogicalPos() {
+      const si = Math.max(0, V.scenes.indexOf(S.current));
+      const sc = V.scenes[si];
+      if (!sc) return { si: 0, mode: 'scene', li: 0, frac: 0 };
+      const lt = clamp(S.now - sc.start, 0, sc.duration);
+      if (!sc.cues || !sc.cues.length) {
+        return { si, mode: 'scene', li: 0, frac: clamp(lt / Math.max(0.1, sc.duration), 0, 1) };
+      }
+      return Object.assign({ si }, captureCuePos(sc.cues, lt, sc.duration));
+    }
+
+    function resolveMappedCueLt(cues, scDur, pos) {
+      const li = clamp(pos.li, 0, cues.length - 1);
+      const c = cues[li];
+      if (pos.mode === 'tail') {
+        const last = cues[cues.length - 1];
+        return last.end + pos.frac * Math.max(0, scDur - last.end);
+      }
+      if (pos.mode === 'gap') {
+        const prevEnd = li > 0 ? cues[li - 1].end : 0;
+        return prevEnd + pos.frac * Math.max(0, c.start - prevEnd);
+      }
+      return c.start + pos.frac * Math.max(0, c.end - c.start);
+    }
+
+    function resolveMappedPos(pos) {
+      if (!V.scenes.length) return 0;
+      const sc = V.scenes[clamp(pos.si, 0, V.scenes.length - 1)];
+      if (!sc) return 0;
+      if (pos.mode === 'scene' || !sc.cues || !sc.cues.length) {
+        return sc.start + pos.frac * sc.duration;
+      }
+      return sc.start + resolveMappedCueLt(sc.cues, sc.duration, pos);
+    }
+
+    async function fetchLocaleTimingsForTarget(target, secondary) {
+      const baseTimings = V.getCfg(target).timingsScript || 'assets/voice/timings.js';
+      const path = secondary ? baseTimings.replace(/\.js$/i, `.${target}.js`) : baseTimings;
+      const previous = V.voice;
+      try {
+        const ok = await loadOptionalScript(path);
+        const voice = ok && V.isVoiceLocaleMatch(V.voice, target) ? V.voice : null;
+        if (voice) V.captureVoice(voice);
+        return voice || V.locales[target] || !secondary ? { voice } : null;
+      } finally {
+        // 旧配音脚本通过 V.voice 交付数据；在语种和新时间轴一起提交之前恢复正在使用的配音。
+        V.voice = previous;
+      }
+    }
+
+    async function prepareLocale(target) {
+      if (shouldProbeLocalePack(target)) await loadOptionalScript(`locales/${target}.js`);
+      if (V.isSharedVoice && V.isSharedVoice()) {
+        return { voice: V.voices._base || V.voice || null, sharedVoice: true };
+      }
+      const secondary = V.isSecondaryLocale(target);
+      const cached = V.voices[target] || (!secondary && V.voices._base);
+      if (cached) return { voice: cached };
+      return fetchLocaleTimingsForTarget(target, secondary);
+    }
+
+    function syncStaticBarLabels(bar, cfg) {
+      const home = bar.querySelector('.ctrl-home');
+      if (home) {
+        home.href = cfg.homeUrl || '';
+        const ht = cfg.homeLabel || uiText('home');
+        home.title = ht;
+        home.setAttribute('aria-label', ht);
+      }
+      const chapTrig = bar.querySelector('.chap-trigger');
+      if (chapTrig) chapTrig.title = uiText('chapTrigger');
+      const chapHd = bar.querySelector('.chap-menu-hd');
+      if (chapHd) chapHd.textContent = uiText('chapHeader');
+      if (ui.mute) ui.mute.setAttribute('aria-label', uiText('soundLabel'));
+      if (ui.toPpt) {
+        const pt = uiText('switchToPpt');
+        ui.toPpt.title = pt;
+        ui.toPpt.setAttribute('aria-label', pt);
+      }
+    }
+
+    function refreshDownloads(bar, cfg, uiCfg) {
+      ui.stopDownloadSync?.();
+      for (const el of bar.querySelectorAll('.ctrl-pptx-download,.pptx-wrap,.ctrl-offline-download')) el.remove();
+      if (V.pptMode) fn.addPptxDownload(bar, cfg, uiCfg);
+      fn.addOfflinePackDownload(bar, uiCfg);
+    }
+
+    function refreshActionLabels() {
+      for (const c of V.controls) {
+        if (!c._el || !c.labelKey) continue;
+        const label = fn.controlLabel(c);
+        c._el.title = label;
+        c._el.setAttribute('aria-label', label);
+        if (!c.icon && !c.render) c._el.textContent = label;
+      }
+    }
+
+    function refreshLocalizedChrome(cfg, uiCfg) {
+      if (ui.retry) ui.retry.textContent = uiText('retryPlayback');
+      fn.syncBufferingText();
+      if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
+      if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
+      fn.syncStartHint(cfg);
+      if (RECORD) return;
+      const bar = ui.bar;
+      if (!bar) return;
+      refreshDownloads(bar, cfg, uiCfg);
+      refreshActionLabels();
+      fn.buildLangMenu(bar);
+      if (V.pptMode && S.pptRt) {
+        S.pptRt.refreshChrome(cfg, uiCfg);
+        fn.syncSubsBtnUI();
+        fn.syncFullUI();
+        return;
+      }
+      syncStaticBarLabels(bar, cfg);
+      ui.track.setAttribute('aria-label', uiText('progressLabel'));
+      ui.track.setAttribute('aria-valuemax', String(V.duration));
+      fn.mountTrackMarks(bar.querySelector('.track'), uiCfg);
+      fn.buildRateMenu(bar, uiCfg);
+      fn.buildChapters(bar);
+      fn.buildSoundMenu(bar);
+      fn.buildSubsMenu();
+      fn.syncRateBtnUI();
+      fn.syncSubsBtnUI();
+      fn.syncFullUI();
+    }
+
+    function resolveTargetLangCode(nextLang) {
+      const trimmed = String(nextLang || '').trim();
+      if (trimmed) return trimmed;
+      return (V.getBaseLang && V.getBaseLang()) || '';
+    }
+
+    function keepSceneAliveOnLocale(shared) {
+      if (!shared || !S.current || !S.current.root) return false;
+      return Boolean(S.current.keepAliveOnLocale || typeof S.current.onLocaleChange === 'function');
+    }
+
+    function syncReloadedLocaleStage(pos, keepRoot) {
+      if (keepRoot) {
+        if (V.localizeDom) V.localizeDom(S.current.root, V.scenes.indexOf(S.current));
+        if (typeof S.current.onLocaleChange === 'function') S.current.onLocaleChange(V.getActiveLang(), S.current.ctx);
+        fn.render(S.now, S.idleSec, false);
+        return;
+      }
+      S.lastSeekTarget = -1;
+      fn.seek(resolveMappedPos(pos), true);
+    }
+
+    function applyPostLocaleReload(pos, target, shared = false) {
+      if (V.syncDocLangAttrs) V.syncDocLangAttrs();
+      const keepRoot = keepSceneAliveOnLocale(shared);
+      if (!keepRoot) {
+        if (S.current && S.current.root) S.current.root.remove();
+        S.current = null;
+      }
+      V.layout();
+      if (V.pptMode && S.pptRt) S.pptRt.rebuildPages();
+      const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
+      if (cfg.title) document.title = cfg.title;
+      fn.mountHudTicks(uiCfg);
+      if (S.audioRt && !V.pptMode && !shared) S.audioRt.reloadTracks(cfg);
+      fn.refreshCatalog();
+      refreshLocalizedChrome(cfg, uiCfg);
+      syncReloadedLocaleStage(pos, keepRoot);
+      V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
+      const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
+      if (hit) fn.flashOsd(hit.label);
+    }
+
+    function pauseMediaForLocaleSwitch(shared) {
+      if (shared) return;
+      if (S.audioRt) S.audioRt.pausePlayback();
+      for (const clip of rt.videoClips) if (clip.pause) clip.pause();
+    }
+
+    async function applyLang(nextLang) {
+      const target = resolveTargetLangCode(nextLang);
+      const prevLang = V.getActiveLang();
+      if (target === prevLang) return prevLang;
+      const shared = Boolean(V.isSharedVoice && V.isSharedVoice());
+      // 等待资源时保留用户的播放意图；共用单语配音时仅切换字幕与画布文案，不打断播放中的音频。
+      if (!shared) fn.endScrub();
+      S.localeLoading = true;
+      S.pendingLang = target;
+      changed('locale', 'playback', 'timeline');
+      try {
+        pauseMediaForLocaleSwitch(shared);
+        V.captureVoice(V.voice);
+        const prepared = await prepareLocale(target);
+        if (!prepared) return prevLang;
+        const pos = captureLogicalPos();
+        rt.langOverridden = true;
+        rt.activeLang = target;
+        V.voice = prepared.voice;
+        if (!shared) V.resetCheckpoints();
+        applyPostLocaleReload(pos, V.getActiveLang(), Boolean(prepared.sharedVoice));
+        return V.getActiveLang();
+      } finally {
+        S.localeLoading = false;
+        S.pendingLang = null;
+        S.lastTs = performance.now();
+        if (!shared && S.playing && S.audioRt && !S.waitingAssets) S.audioRt.startPlayback();
+        fn.syncPlaybackFrame();
+        changed('locale', 'playback', 'timeline');
+      }
+    }
+
+    function setLang(nextLang) {
+      const pending = S.localeSwitch.then(() => applyLang(nextLang));
+      S.localeSwitch = pending.catch(() => {});
+      return pending;
+    }
+
+    Object.assign(fn, { loadOptionalScript, setLang, ensureDynamicBootAssets, refreshLocalizedChrome });
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13c-player-chrome.js · 控制栏 DOM、自定义按钮/下载入口、章节/倍速/声音/字幕菜单、进度条拖放与 OSD */
+(function (V) {
+  V._rt.factories.createPlayerChrome = function (ctx) {
+    const { S, fn, ui, RECORD, uiText, changed } = ctx;
+    const { clamp, h, toggle } = V.u;
+    const rt = V._rt;
+    const { getUiCfg, makeCtrlIcon, swapBtnIcon, fmtTime, fmtRate } = rt.ui;
+
+    function buildCustomControlBtn(c, pos, uiCfg) {
+      if (typeof c.render === 'function') return c.render(h, V);
+      const title = fn.controlLabel(c);
+      if (c.icon) {
+        const cls = pos === 'right' ? 'ctrl-rbtn ctrl-icon-btn' : 'ctrl-icon-btn';
+        return h('button', { class: cls, 'data-custom-ctrl': c.id || '', title, 'aria-label': title }, makeCtrlIcon(uiCfg.icons[c.icon] || c.icon));
+      }
+      return h('button', { 'data-custom-ctrl': c.id || '', title }, c.labelKey ? title : (c.label || c.id || ''));
+    }
+
+    function renderCustomControls(pos, uiCfg) {
+      return V.controls.filter(c => (c.position || 'right') === pos).map(c => {
+        const btn = buildCustomControlBtn(c, pos, uiCfg);
+        if (typeof c.run === 'function') btn.addEventListener('click', () => fn.runAction ? fn.runAction(c.id) : V.player.actions.run(c.id));
+        else if (typeof c.onClick === 'function') btn.addEventListener('click', e => c.onClick(e, V));
+        c._el = btn;
+        return btn;
+      });
+    }
+
+    function addPptxDownload(bar, cfg, uiCfg) {
+      const items = S.downloads.read().items.filter(item => item.id !== 'offline');
+      const byMode = new Map(items.map(item => [item.id, item]));
+      const modes = [...byMode.keys()];
+      if (!modes.length) return;
+      const icon = () => makeCtrlIcon(uiCfg.icons.download);
+      const label = uiText('downloadPptx');
+      const fileAttrs = mode => ({ href: byMode.get(mode).href, download: byMode.get(mode).filename });
+      const optionLabel = mode => uiText(mode === 'image' ? 'downloadPptxImage' : 'downloadPptxEditable');
+      const fullButton = bar.querySelector('[data-act="full"]');
+      if (modes.length === 1) {
+        const title = modes[0] === 'image' ? label : `${label}（${optionLabel(modes[0])}）`;
+        bar.insertBefore(h('a', { ...fileAttrs(modes[0]), class: 'ctrl-rbtn ctrl-icon-btn ctrl-pptx-download', title, 'aria-label': title }, icon()), fullButton);
+        return;
+      }
+      const trigger = h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'pptx-menu', title: label, 'aria-label': label, 'aria-expanded': 'false' }, icon());
+      trigger.onclick = () => setOpenMenu(bar, bar.dataset.menu === 'pptx' ? '' : 'pptx');
+      const links = modes.map(mode => {
+        const link = h('a', { ...fileAttrs(mode), class: 'pptx-download-option', 'data-pptx-mode': mode }, optionLabel(mode));
+        link.onclick = () => setOpenMenu(bar, '');
+        return link;
+      });
+      bar.insertBefore(h('div', { class: 'pptx-wrap' }, trigger, h('div', { class: 'pptx-menu' }, links)), fullButton);
+    }
+
+    function addOfflinePackDownload(bar, uiCfg) {
+      if (!S.downloads.read().items.some(item => item.id === 'offline')) return;
+      const fullButton = bar.querySelector('[data-act="full"]');
+      const btn = h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn ctrl-offline-download', 'data-act': 'offline-pack' }, makeCtrlIcon(uiCfg.icons.download));
+      function sync() {
+        const { status, percent } = S.downloads.read();
+        const busy = status === 'running';
+        btn.title = busy ? uiText('offlinePacking', { pct: percent }) : uiText('downloadOfflinePack');
+        btn.setAttribute('aria-label', btn.title);
+        if (busy) btn.setAttribute('aria-busy', 'true');
+        else btn.removeAttribute('aria-busy');
+        btn.style.opacity = busy ? '0.65' : '';
+      }
+      sync();
+      ui.stopDownloadSync = V.player.downloads.subscribe(sync);
+      btn.onclick = async e => {
+        e.stopPropagation();
+        if (S.downloads.read().status === 'running') { S.downloads.cancel(); return; }
+        try { await S.downloads.start('offline'); flashOsd(uiText('offlineDone'), 1400); }
+        catch (error) {
+          if (error.name !== 'AbortError') console.error(error);
+          flashOsd(uiText(error.name === 'AbortError' ? 'offlineCancelled' : 'offlineFailed'), 1400);
+        }
+      };
+      bar.insertBefore(btn, fullButton);
+    }
+
+    function buildControlsBar(cfg, uiCfg) {
+      const homeTitle = cfg.homeLabel || uiText('home');
+      const homeLink = !cfg.homeUrl ? null : h('a', { class: 'ctrl-home ctrl-icon-btn', href: cfg.homeUrl, title: homeTitle, 'aria-label': homeTitle }, makeCtrlIcon(uiCfg.icons.home));
+      const rateLabel = uiText('rate', { rate: '1.0x' });
+      const rateWrap = uiCfg.rate
+        ? h('div', { class: 'rate-wrap' },
+            h('button', { class: 'ctrl-rbtn ctrl-icon-btn rate-trigger', 'data-act': 'rate', title: rateLabel, 'aria-label': rateLabel }, makeCtrlIcon(uiCfg.icons.rate)),
+            h('div', { class: 'rate-menu' }))
+        : null;
+      const webLabel = uiText('webEnter');
+      const pptBtn = cfg.ppt ? h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'to-ppt', title: uiText('switchToPpt'), 'aria-label': uiText('switchToPpt') }, makeCtrlIcon(uiCfg.icons.pptMode)) : null;
+      const webFullBtn = uiCfg.webFull ? h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'webfull', title: webLabel, 'aria-label': webLabel }, makeCtrlIcon(uiCfg.icons.webEnter)) : null;
+      const playLabel = uiText('play'), subsLabel = uiText('subtitles'), fullLabel = uiText('fullEnter');
+      return h('div', { id: 'controls', 'data-interactive': '1' },
+        homeLink,
+        h('button', { class: 'ctrl-icon-btn', 'data-act': 'play', 'data-state': 'paused', 'aria-pressed': 'false', title: playLabel, 'aria-label': playLabel }, makeCtrlIcon(uiCfg.icons.play)),
+        ...renderCustomControls('left', uiCfg),
+        h('span', { class: 'time' }, '0:00'),
+        h('div', { class: 'track', role: 'slider', tabindex: '0', 'aria-label': uiText('progressLabel'), 'aria-valuemin': '0' }, h('div', { class: 'fill' }), h('i', { class: 'thumb' }), h('div', { class: 'track-tip' })),
+        h('div', { class: 'chap-wrap' },
+          h('button', { class: 'chap-trigger', 'data-act': 'chap', title: uiText('chapTrigger') }, h('span', { class: 'chap-cur-txt' }), h('i', { class: 'chap-caret' }, makeCtrlIcon(uiCfg.icons.chapCaret))),
+          h('div', { class: 'chap-menu' }, h('div', { class: 'chap-menu-hd' }, uiText('chapHeader')), h('div', { class: 'chap-list' }))),
+        ...renderCustomControls('right', uiCfg),
+        rateWrap,
+        h('div', { class: 'lang-wrap', hidden: true },
+          h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn lang-trigger', 'data-act': 'lang', 'aria-expanded': 'false' },
+            makeCtrlIcon(uiCfg.icons.lang)),
+          h('div', { class: 'lang-menu' })),
+        h('div', { class: 'subs-wrap' },
+          h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'subs', type: 'button', title: subsLabel, 'aria-label': subsLabel,
+            'aria-controls': 'subtitle-settings', 'aria-expanded': 'false' }, makeCtrlIcon(uiCfg.icons.subsOn)),
+          h('div', { id: 'subtitle-settings', class: 'subs-menu', role: 'group', inert: true })),
+        h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'mute', title: uiText('soundOnTip', { pct: 100 }), 'aria-label': uiText('soundLabel') }, makeCtrlIcon(uiCfg.icons.volumeOn)),
+        h('div', { class: 'sound-menu' }),
+        pptBtn, webFullBtn,
+        h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'full', title: fullLabel, 'aria-label': fullLabel }, makeCtrlIcon(uiCfg.icons.fullEnter)));
+    }
+
+    function syncStartHint(cfg) {
+      if (!ui.startHint) return;
+      const hintKey = S.ended ? 'replay' : 'play';
+      const label = cfg.startHint || uiText(hintKey);
+      swapBtnIcon(ui.startHint, hintKey, getUiCfg(cfg).icons[hintKey], label);
+      ui.startHint.hidden = !fn.stageInput('stageClick') && !cfg.startHint;
+    }
+
+    function syncBufferingText() {
+      if (!ui.bufferingText) return;
+      if (S.bufferingError) ui.bufferingText.textContent = uiText(rt.loading ? 'loadingFailed' : S.bufferingError);
+      else ui.bufferingText.textContent = S.buffering ? uiText(rt.loading ? 'loading' : 'buffering') : '';
+    }
+
+    function scheduleUiHide(ms) {
+      if (S.externalControls) return;
+      clearTimeout(S.idleTimer);
+      S.idleTimer = setTimeout(() => document.body.classList.remove('ui-active'), ms);
+    }
+
+    function flashUi(ms = 1500) {
+      if (S.externalControls) return;
+      // 仅在页面标签不可见时跳过唤醒，防止调试工具失焦导致鼠标移入控制栏无法亮起
+      if (document.hidden) return;
+      document.body.classList.add('ui-active');
+      scheduleUiHide(ms);
+    }
+
+    function flashOsd(text, ms = 680) {
+      const uiCfg = getUiCfg(V._cfgSnapshot());
+      if (RECORD || !uiCfg.osd || !ui.osd || !text) return;
+      ui.osd.textContent = text;
+      ui.osd.classList.add('is-show');
+      clearTimeout(S.osdTimer);
+      S.osdTimer = setTimeout(() => { if (ui.osd) ui.osd.classList.remove('is-show'); }, ms);
+    }
+    V.flashOsd = flashOsd;
+
+    function syncVolumeSliderUI(st) {
+      const pct = st.muted ? 0 : Math.round(st.volume * 100);
+      if (ui.volRange) {
+        ui.volRange.value = String(pct);
+        ui.volRange.style.setProperty('--vol-pct', pct + '%');
+      }
+      if (ui.volVal) ui.volVal.textContent = pct + '%';
+    }
+
+    function syncSoundLabelsUI(st) {
+      if (ui.volRange) ui.volRange.setAttribute('aria-label', uiText('volAria'));
+      if (ui.soundVoiceTxt) ui.soundVoiceTxt.textContent = uiText('voiceItem');
+      if (ui.soundBgmTxt) ui.soundBgmTxt.textContent = uiText('bgmItem');
+      if (ui.soundMuteTxt) ui.soundMuteTxt.textContent = st.hasBgm ? uiText('muteAllItem') : uiText('muteItem');
+    }
+
+    function syncSoundMenuUI() {
+      if (!S.audioRt) return;
+      changed('audio');
+      const st = S.audioRt.getState(S.now);
+      if (ui.mute) {
+        const icons = getUiCfg(V._cfgSnapshot()).icons;
+        const [key, label] = S.audioRt.resolveSoundBtnSpec();
+        ui.mute.classList.toggle('is-off', st.muted);
+        ui.mute.classList.toggle('is-blocked', Boolean(st.audioBlocked && !st.muted));
+        ui.mute.dataset.soundMode = key;
+        swapBtnIcon(ui.mute, key, icons[key], label);
+      }
+      syncVolumeSliderUI(st);
+      syncSoundLabelsUI(st);
+      if (ui.soundVoice) { ui.soundVoice.hidden = !st.hasBgm; toggle(ui.soundVoice, 'on', st.voiceOn); }
+      if (ui.soundBgm) { ui.soundBgm.hidden = !st.hasBgm; toggle(ui.soundBgm, 'on', st.bgmOn); }
+      if (ui.soundSepBgm) ui.soundSepBgm.hidden = !st.hasBgm;
+      if (ui.soundAllMute) toggle(ui.soundAllMute, 'on', st.muted);
+    }
+
+    function stepVolumeBy(delta, showOsd = true) {
+      if (!S.audioRt) return;
+      const cur = S.audioRt.getState(S.now);
+      const base = cur.muted && cur.volume <= 0.001 ? 0 : cur.volume;
+      const next = Math.round(clamp(base + delta, 0, 1) * 100) / 100;
+      S.audioRt.setVolume(next);
+      if (!showOsd) return;
+      const pct = Math.round(next * 100);
+      flashOsd(pct <= 0 ? uiText('osdMutedZero') : uiText('osdVol', { pct }));
+    }
+
+    function bindVolumeWheel(el) {
+      if (!el || el._wheelBound) return;
+      el._wheelBound = true;
+      el.addEventListener('wheel', e => {
+        if (!e.deltaY) return;
+        e.preventDefault();
+        e.stopPropagation();
+        stepVolumeBy(e.deltaY < 0 ? 0.05 : -0.05, true);
+      }, { passive: false });
+    }
+
+    function positionSoundMenu(bar) {
+      if (!ui.soundMenu || !ui.mute || !bar) return;
+      const barRect = bar.getBoundingClientRect(), btnRect = ui.mute.getBoundingClientRect();
+      if (!barRect.width || !btnRect.width) return;
+      const menuW = ui.soundMenu.offsetWidth || 176;
+      const center = btnRect.left - barRect.left + btnRect.width / 2;
+      ui.soundMenu.style.left = Math.round(clamp(center - menuW / 2, 8, Math.max(8, barRect.width - menuW - 8))) + 'px';
+    }
+
+    function restoreMenuFocus(bar, menu) {
+      const trigger = {
+        chap: '.chap-trigger', rate: '.rate-trigger', lang: '.lang-trigger',
+        sound: '[data-act=mute]', subs: '[data-act=subs]', pptx: '[data-act=pptx-menu]',
+      }[menu];
+      if (trigger) bar.querySelector(trigger)?.focus();
+    }
+
+    const MENU_OPEN_CLASSES = [['chap', 'chap-open'], ['rate', 'rate-open'], ['lang', 'lang-open'], ['sound', 'sound-open']];
+
+    function syncMenuExpandedAttrs(bar, mode) {
+      bar.querySelector('.lang-trigger')?.setAttribute('aria-expanded', String(mode === 'lang'));
+      bar.querySelector('[data-act="pptx-menu"]')?.setAttribute('aria-expanded', String(mode === 'pptx'));
+      ui.subs?.setAttribute('aria-expanded', String(mode === 'subs'));
+      if (ui.subsMenu) ui.subsMenu.inert = mode !== 'subs';
+    }
+
+    function setOpenMenu(bar, which, restoreFocus = false) {
+      if (!bar) return;
+      const prev = bar.dataset.menu || '', mode = which || '';
+      if (restoreFocus) restoreMenuFocus(bar, prev);
+      if (mode === 'sound') positionSoundMenu(bar);
+      bar.dataset.menu = mode;
+      bar.classList.toggle('menu-open', Boolean(mode));
+      for (const [k, cls] of MENU_OPEN_CLASSES) bar.classList.toggle(cls, mode === k);
+      syncMenuExpandedAttrs(bar, mode);
+      document.body.classList.toggle('menu-open', Boolean(mode));
+      if (prev && !mode) {
+        const ae = document.activeElement;
+        if (ae && bar.contains(ae) && ae.tagName === 'INPUT') ae.blur();
+        scheduleUiHide(getUiCfg(V._cfgSnapshot()).idleHideDelay);
+      }
+    }
+
+    function syncRateMenuSelection() {
+      if (!ui.rateItems) return;
+      ui.rateItems.forEach(({ el, rate }) => toggle(el, 'on', Math.abs(rate - S.playbackRate) < 0.01));
+    }
+
+    function syncRateBtnUI() {
+      if (!ui.rate) return;
+      const isNormal = Math.abs(S.playbackRate - 1) < 0.01;
+      const txt = fmtRate(S.playbackRate), label = uiText('rate', { rate: txt });
+      ui.rate.classList.toggle('on', !isNormal);
+      ui.rate.classList.toggle('ctrl-icon-btn', isNormal);
+      if (isNormal) { swapBtnIcon(ui.rate, 'rate', getUiCfg(V._cfgSnapshot()).icons.rate, label); return; }
+      ui.rate.title = label;
+      ui.rate.setAttribute('aria-label', label);
+      if (ui.rate._icoKey !== txt) { ui.rate._icoKey = txt; ui.rate.textContent = txt; }
+    }
+
+    function mountHudTicks(uiCfg) {
+      const hudTrack = document.querySelector('#hud .hud-track');
+      if (!hudTrack) return;
+      hudTrack.querySelectorAll('.hud-tick').forEach(n => n.remove());
+      if (!uiCfg.chapterMarks || V.duration <= 0) return;
+      fn.chaptersList().forEach((ch, i) => {
+        if (i > 0) hudTrack.appendChild(h('i', { class: 'hud-tick', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }));
+      });
+    }
+
+    function mountTrackMarks(track, uiCfg) {
+      if (!track) return;
+      track.querySelectorAll('.mark').forEach(n => n.remove());
+      if (!uiCfg.chapterMarks || V.duration <= 0) return;
+      const refNode = track.querySelector('.thumb');
+      fn.chaptersList().forEach((ch, i) => {
+        if (i <= 0) return;
+        track.insertBefore(h('i', { class: 'mark', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }), refNode);
+      });
+    }
+
+    function bindTrackHoverHint(track) {
+      if (!track) return;
+      const tip = track.querySelector('.track-tip');
+      track.addEventListener('pointermove', e => {
+        if (!tip || V.duration <= 0) return;
+        const rect = track.getBoundingClientRect();
+        const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width));
+        const t = ratio * V.duration, ch = fn.activeChapterAt(t);
+        tip.textContent = ch ? `${String(ch.index + 1).padStart(2, '0')} ${ch.title}  ${fmtTime(t)}` : fmtTime(t);
+        const half = (tip.offsetWidth || 96) / 2;
+        tip.style.left = `${Math.round(clamp(ratio * rect.width, half, Math.max(half, rect.width - half)))}px`;
+        tip.classList.add('is-show');
+      });
+      const hideTip = () => { if (tip) tip.classList.remove('is-show'); };
+      track.addEventListener('pointerleave', hideTip);
+      track.addEventListener('pointercancel', hideTip);
+    }
+
+    function buildChapters(bar) {
+      const list = bar.querySelector('.chap-list'), trig = bar.querySelector('.chap-trigger');
+      ui.chapLabel = bar.querySelector('.chap-cur-txt');
+      if (!list || !trig) return;
+      ui.lastChapter = -1;
+      list.innerHTML = '';
+      ui.chapItems = S.catalog.chapters.map((sc, i) => {
+        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(i + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, fmtTime(sc.start)));
+        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); fn.selectChapter(i); if (!e.detail) trig.focus(); };
+        list.appendChild(item);
+        return item;
+      });
+      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
+    }
+
+    function buildRateMenu(bar, uiCfg) {
+      const menu = bar.querySelector('.rate-menu'), trig = bar.querySelector('.rate-trigger');
+      if (!menu || !trig) return;
+      menu.innerHTML = '';
+      ui.rateItems = uiCfg.rates.map(r => {
+        const el = h('button', { type: 'button', class: 'rate-item' }, h('span', null, fmtRate(r)), h('i', null, '✓'));
+        el.onclick = e => { e.stopPropagation(); V.player.speed.setRate(r); setOpenMenu(bar, ''); if (!e.detail) trig.focus(); };
+        menu.appendChild(el);
+        return { el, rate: r };
+      });
+      syncRateMenuSelection();
+      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'rate' ? '' : 'rate'); };
+    }
+
+    function syncLangTriggerUI(bar, trig, activeEntry) {
+      if (!trig) return;
+      const langTitle = `${uiText('language')}：${activeEntry.label}`;
+      trig.title = langTitle;
+      trig.setAttribute('aria-label', langTitle);
+      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'lang' ? '' : 'lang'); };
+    }
+
+    function renderLangMenuItems(bar, menu, trig, locales, active) {
+      if (!menu) return;
+      menu.innerHTML = '';
+      ui.langItems = locales.map(entry => {
+        const el = h('button', { type: 'button', class: 'lang-item' + (entry.code.toLowerCase() === active ? ' on' : ''), 'data-lang': entry.code }, h('span', null, entry.label), h('i', null, '✓'));
+        el.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); fn.setLang(entry.code); if (!e.detail) trig?.focus(); };
+        menu.appendChild(el);
+        return { el, code: entry.code };
+      });
+    }
+
+    // 多语言切换复用标准图标按钮尺寸，点击居中弹出语言选项列表
+    function buildLangMenu(bar) {
+      const wrap = bar?.querySelector('.lang-wrap');
+      if (!wrap) return;
+      const trig = wrap.querySelector('.lang-trigger'), menu = wrap.querySelector('.lang-menu');
+      const locales = V.getAvailableLocales?.() || [];
+      if (locales.length <= 1) {
+        wrap.hidden = true;
+        if (menu) menu.innerHTML = '';
+        ui.langItems = [];
+        return;
+      }
+      wrap.hidden = false;
+      const active = (V.getActiveLang?.() || V.getBaseLang?.() || '').toLowerCase();
+      const activeEntry = locales.find(e => e.code.toLowerCase() === active) || locales[0];
+      syncLangTriggerUI(bar, trig, activeEntry);
+      renderLangMenuItems(bar, menu, trig, locales, active);
+    }
+
+    function buildSoundMenu(bar) {
+      const menu = bar.querySelector('.sound-menu');
+      ui.soundMenu = menu;
+      if (!menu) return;
+      menu.innerHTML = '';
+      ui.volRange = h('input', { class: 'sound-vol-range', type: 'range', min: '0', max: '100', step: '1', value: '100', 'aria-label': uiText('volAria') });
+      ui.volVal = h('span', { class: 'sound-vol-val' }, '100%');
+      const volRow = h('div', { class: 'sound-vol-row' }, ui.volRange, ui.volVal);
+      volRow.onclick = e => e.stopPropagation();
+      ui.volRange.oninput = () => V.player.audio.setVolume(Number(ui.volRange.value) / 100);
+      ui.soundVoiceTxt = h('span', null, uiText('voiceItem'));
+      ui.soundBgmTxt = h('span', null, uiText('bgmItem'));
+      ui.soundVoice = h('div', { class: 'sound-item', 'data-sound': 'voice' }, ui.soundVoiceTxt, h('i', null, '✓'));
+      ui.soundBgm = h('div', { class: 'sound-item', 'data-sound': 'bgm' }, ui.soundBgmTxt, h('i', null, '✓'));
+      ui.soundSepBgm = h('div', { class: 'sound-sep' });
+      ui.soundMuteTxt = h('span', null, uiText('muteAllItem'));
+      ui.soundAllMute = h('div', { class: 'sound-item', 'data-sound': 'mute' }, ui.soundMuteTxt, h('i', null, '✓'));
+      ui.soundVoice.onclick = e => { e.stopPropagation(); V.player.audio.toggleVoice(); };
+      ui.soundBgm.onclick = e => { e.stopPropagation(); V.player.audio.toggleBgm(); };
+      ui.soundAllMute.onclick = e => { e.stopPropagation(); S.audioRt.setMuted(!S.audioRt.isAllMuted()); };
+      menu.append(volRow, h('div', { class: 'sound-sep' }), ui.soundVoice, ui.soundBgm, ui.soundSepBgm, ui.soundAllMute);
+      bindVolumeWheel(menu);
+      syncSoundMenuUI();
+    }
+
+    function bindMenuAutoClose(bar) {
+      const wrapSels = ['.chap-wrap', '.rate-wrap', '.lang-wrap', '.pptx-wrap', '.subs-wrap'];
+      addEventListener('pointerdown', e => {
+        const inMenuWrap = wrapSels.some(sel => bar.querySelector(sel)?.contains(e.target));
+        const inSound = ui.mute?.contains(e.target) || ui.soundMenu?.contains(e.target);
+        if (!inMenuWrap && !inSound) setOpenMenu(bar, '');
+      });
+    }
+
+    function bindScrubber(el) {
+      if (!el) return;
+      el.addEventListener('pointerdown', e => {
+        if (S.scrubbing || S.localeLoading) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const startX = e.clientX;
+        let dragged = false;
+        const toTime = cx => clamp((cx - el.getBoundingClientRect().left) / Math.max(1, el.getBoundingClientRect().width)) * V.duration;
+        const gesture = fn.beginScrub(toTime(e.clientX));
+        el.setPointerCapture?.(e.pointerId);
+        const listeners = new AbortController(), options = { signal: listeners.signal };
+        const up = () => {
+          listeners.abort();
+          if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+          fn.endScrub(S.now, gesture);
+        };
+        const onEnd = ev => { if (ev.pointerId === e.pointerId) up(); };
+        addEventListener('pointermove', ev => {
+          if (ev.pointerId !== e.pointerId || (!dragged && Math.abs(ev.clientX - startX) < 3)) return;
+          dragged = true;
+          fn.previewScrub(toTime(ev.clientX), gesture);
+        }, options);
+        addEventListener('pointerup', onEnd, options);
+        addEventListener('pointercancel', onEnd, options);
+        addEventListener('blur', up, options);
+        document.addEventListener('visibilitychange', () => { if (document.hidden) up(); }, options);
+      });
+    }
+
+    function syncStageHintBtn(icons) {
+      if (!ui.startHint) return;
+      const hintKey = S.ended ? 'replay' : 'play';
+      swapBtnIcon(ui.startHint, hintKey, icons[hintKey], uiText(hintKey));
+    }
+
+    function syncPlayBtnUI() {
+      if (!ui.play) return;
+      const state = S.playing ? 'playing' : (S.ended ? 'ended' : 'paused');
+      const key = S.playing ? 'pause' : (S.ended ? 'replay' : 'play');
+      const label = uiText(key), icons = getUiCfg(V._cfgSnapshot()).icons;
+      syncStageHintBtn(icons);
+      if (ui.play.dataset.state === state && ui.play.getAttribute('aria-label') === label && ui.play._playIcon === icons[key]) return;
+      ui.play._playIcon = icons[key];
+      ui.play.dataset.state = state;
+      ui.play.setAttribute('aria-pressed', String(S.playing));
+      swapBtnIcon(ui.play, key, icons[key], label);
+    }
+
+    function syncSubsBtnUI() {
+      if (!ui.subs) return;
+      const icons = getUiCfg(V._cfgSnapshot()).icons, key = S.showSubs ? 'subsOn' : 'subsOff';
+      ui.subs.classList.toggle('is-off', !S.showSubs);
+      ui.subsToggle.checked = S.showSubs;
+      swapBtnIcon(ui.subs, key, icons[key], uiText('subtitles'));
+    }
+
+    function subtitleItem(input, label) {
+      return h('label', { class: 'sound-item' }, input, h('span', null, uiText(label)), h('i', { 'aria-hidden': 'true' }, '✓'));
+    }
+
+    function subtitleOptions(key, label, options) {
+      const chosen = rt.subtitlesRuntime.getAppearance()[key];
+      const fields = options.map(([value, text]) => {
+        const input = h('input', { type: 'radio', name: `subtitle-${key}`, value, checked: value === chosen });
+        input.onchange = () => fn.setSubtitleAppearance({ [key]: value });
+        return subtitleItem(input, text);
+      });
+      return h('fieldset', null, h('legend', null, uiText(label)), h('div', { class: 'subs-options' }, fields));
+    }
+
+    function buildSubsMenu() {
+      ui.subsToggle = h('input', { type: 'checkbox', checked: S.showSubs });
+      ui.subsToggle.onchange = () => V.player.subtitles.setVisible(ui.subsToggle.checked);
+      ui.subsMenu.setAttribute('aria-label', uiText('subtitleSettings'));
+      ui.subsMenu.replaceChildren(
+        subtitleItem(ui.subsToggle, 'subtitleShow'),
+        h('div', { class: 'sound-sep' }),
+        subtitleOptions('size', 'subtitleSize', [['small', 'subtitleSmall'], ['medium', 'subtitleMedium'], ['large', 'subtitleLarge']]),
+        h('div', { class: 'sound-sep' }),
+        subtitleOptions('align', 'subtitleAlign', [['center', 'subtitleCenter'], ['left', 'subtitleLeft']]));
+    }
+
+    function buildSubsMenuSelection(value) {
+      for (const input of ui.subsMenu.querySelectorAll('input[type="radio"]')) {
+        input.checked = input.value === value[input.name.slice('subtitle-'.length)];
+      }
+    }
+
+    function buildPptUI(cfg, uiCfg) {
+      const bar = ui.bar;
+      addPptxDownload(bar, cfg, uiCfg);
+      addOfflinePackDownload(bar, uiCfg);
+      buildLangMenu(bar);
+      ui.webfull = bar.querySelector('[data-act=webfull]');
+      ui.full = bar.querySelector('[data-act=full]');
+      S.pptRt.init(bar);
+      if (ui.webfull) ui.webfull.onclick = () => fn.setWebFull(!S.webFull);
+      if (ui.full) ui.full.onclick = fn.toggleOsFull;
+    }
+
+    function buildUI(uiCfg) {
+      const bar = ui.bar, track = bar.querySelector('.track');
+      ui.track = track;
+      track.setAttribute('aria-valuemax', String(V.duration));
+      track.onkeydown = e => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+        if (direction) fn.seekDeltaShortcut(direction * (e.shiftKey ? 1 : 5));
+        else if (e.key === 'Home' || e.key === 'End') fn.seek(e.key === 'Home' ? 0 : V.duration, true);
+        else return;
+        e.preventDefault();
+      };
+      ui.play = bar.querySelector('[data-act=play]');
+      ui.fill = bar.querySelector('.fill');
+      ui.thumb = bar.querySelector('.thumb');
+      ui.time = bar.querySelector('.time');
+      ui.rate = bar.querySelector('[data-act=rate]');
+      ui.subs = bar.querySelector('[data-act=subs]');
+      ui.subsMenu = bar.querySelector('.subs-menu');
+      ui.mute = bar.querySelector('[data-act=mute]');
+      ui.toPpt = bar.querySelector('[data-act=to-ppt]');
+      ui.webfull = bar.querySelector('[data-act=webfull]');
+      ui.full = bar.querySelector('[data-act=full]');
+
+      ui.play.onclick = () => (S.playing ? V.player.playback.pause() : V.player.playback.play());
+      mountTrackMarks(track, uiCfg);
+      bindScrubber(track);
+      bindTrackHoverHint(track);
+      buildChapters(bar);
+      buildRateMenu(bar, uiCfg);
+      buildLangMenu(bar);
+      buildSubsMenu();
+      ui.subs.onclick = () => setOpenMenu(bar, bar.dataset.menu === 'subs' ? '' : 'subs');
+      buildSoundMenu(bar);
+      bindMenuAutoClose(bar);
+
+      syncRateBtnUI();
+      syncSubsBtnUI();
+      syncSoundMenuUI();
+      bindVolumeWheel(ui.mute);
+      ui.mute.onclick = e => {
+        e.stopPropagation();
+        if (S.audioRt && S.audioRt.consumeRecentUnlock && S.audioRt.consumeRecentUnlock()) {
+          flashOsd(uiText('osdVol', { pct: Math.round(S.audioRt.getState(S.now).volume * 100) }));
+          return;
+        }
+        setOpenMenu(bar, bar.dataset.menu === 'sound' ? '' : 'sound');
+      };
+      if (ui.toPpt) ui.toPpt.onclick = e => { e.stopPropagation(); V.player.presentation.setMode('ppt'); };
+      addOfflinePackDownload(bar, uiCfg);
+      if (ui.webfull) ui.webfull.onclick = () => fn.setWebFull(!S.webFull);
+      ui.full.onclick = fn.toggleOsFull;
+      if (fn.stageInput('shortcuts')) fn.bindKeyboard(bar);
+    }
+
+    function syncProgressUI() {
+      const pct = clamp(S.now / V.duration) * 100 + '%';
+      if (ui.lastProgress !== pct) {
+        ui.fill.style.width = pct;
+        if (ui.thumb) ui.thumb.style.left = pct;
+        ui.lastProgress = pct;
+      }
+      const seconds = Math.min(V.duration, Math.round(S.now));
+      if (ui.track && ui.lastTrackTime !== seconds) {
+        ui.track.setAttribute('aria-valuenow', String(seconds));
+        ui.track.setAttribute('aria-valuetext', fmtTime(S.now));
+        ui.lastTrackTime = seconds;
+      }
+    }
+
+    function updateUI() {
+      if (V.pptMode && S.pptRt) { S.pptRt.syncUI(); return; }
+      if (!ui.fill) return;
+      syncProgressUI();
+      const time = fmtTime(S.now) + ' / ' + fmtTime(V.duration);
+      if (!ui.time.dataset.copied && ui.time.textContent !== time) ui.time.textContent = time;
+      const curCh = fn.activeChapterAt(S.now), idx = curCh ? curCh.index : V.scenes.indexOf(S.current);
+      const title = curCh ? curCh.title : (S.current && S.current.title);
+      const chapter = title ? `${String(idx + 1).padStart(2, '0')} ${title}` : '';
+      if (ui.chapLabel && ui.chapLabel.textContent !== chapter) ui.chapLabel.textContent = chapter;
+      syncPlayBtnUI();
+      if (ui.chapItems && ui.lastChapter !== idx) {
+        ui.chapItems.forEach((it, i) => toggle(it, 'on', i === idx));
+        ui.lastChapter = idx;
+      }
+      V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
+    }
+
+    Object.assign(fn, {
+      renderCustomControls, addPptxDownload, addOfflinePackDownload, buildControlsBar, syncStartHint,
+      syncBufferingText, scheduleUiHide, flashUi, flashOsd, syncSoundMenuUI, stepVolumeBy, bindVolumeWheel,
+      positionSoundMenu, setOpenMenu, syncRateMenuSelection, syncRateBtnUI, mountHudTicks, mountTrackMarks,
+      buildChapters, buildRateMenu, buildLangMenu, buildSoundMenu, bindMenuAutoClose, bindScrubber, syncPlayBtnUI,
+      syncSubsBtnUI, buildSubsMenu, buildSubsMenuSelection, buildPptUI, buildUI, updateUI,
+    });
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13d-player-input.js · 全屏/网页全屏、键盘快捷键、指针平滑坐标与 PotPlayer 速隐 */
+(function (V) {
+  V._rt.factories.createPlayerInput = function (ctx) {
+    const { S, fn, ui, ptr, sandboxState, RECORD, uiText, changed } = ctx;
+    const { clamp } = V.u;
+    const getUiCfg = V._rt.ui.getUiCfg;
+
+    function chaptersList() {
+      return V.getChapters ? V.getChapters() : [];
+    }
+
+    function activeChapterAt(t = S.now) {
+      return V.chapterAt ? V.chapterAt(t) : null;
+    }
+
+    function isOsFull() {
+      return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+
+    function syncParentFrameFull(on) {
+      try {
+        const frameEl = window.frameElement;
+        if (!frameEl) return;
+        if (on) {
+          S.savedFrameStyle = frameEl.getAttribute('style');
+          frameEl.style.cssText += ';position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;z-index:2147483647 !important;border:0 !important;border-radius:0 !important;margin:0 !important;';
+        } else if (S.savedFrameStyle === null) frameEl.removeAttribute('style');
+        else frameEl.setAttribute('style', S.savedFrameStyle);
+      } catch {}
+    }
+
+    function setBtnIcon(btn, cacheKey, iconSpec, title, active) {
+      if (!btn || !btn.classList.contains('ctrl-icon-btn')) return;
+      btn.classList.toggle('on', active);
+      V._rt.ui.swapBtnIcon(btn, cacheKey, iconSpec, title);
+    }
+
+    function syncFullUI() {
+      const osOn = isOsFull();
+      const icons = getUiCfg(V.getCfg()).icons;
+      changed('display');
+      document.body.classList.toggle('os-full', osOn);
+      document.body.classList.toggle('web-full', S.webFull);
+      setBtnIcon(ui.webfull, S.webFull ? 'webExit' : 'webEnter', S.webFull ? icons.webExit : icons.webEnter, uiText(S.webFull ? 'webExit' : 'webEnter'), S.webFull);
+      setBtnIcon(ui.full, osOn ? 'fullExit' : 'fullEnter', osOn ? icons.fullExit : icons.fullEnter, uiText(osOn ? 'fullExit' : 'fullEnter'), osOn);
+      fn.scheduleUiHide(getUiCfg(V.getCfg()).idleHideDelay);
+      fit();
+    }
+
+    function setWebFull(on) {
+      S.webFull = Boolean(on);
+      syncParentFrameFull(S.webFull);
+      syncFullUI();
+      try { window.parent.postMessage({ type: 'video:webfull', active: S.webFull }, '*'); } catch {}
+    }
+
+    function fallbackWebFull(toggleMode) {
+      if (getUiCfg(V.getCfg()).webFull) setWebFull(toggleMode ? !S.webFull : true);
+    }
+
+    function setFullscreen(active) {
+      if (Boolean(active) === isOsFull()) return Promise.resolve();
+      const element = active ? document.documentElement : document;
+      const request = active ? (element.requestFullscreen || element.webkitRequestFullscreen)
+        : (document.exitFullscreen || document.webkitExitFullscreen);
+      if (!request) return Promise.reject(new DOMException('Fullscreen unavailable', 'NotSupportedError'));
+      return Promise.resolve(request.call(element));
+    }
+
+    function toggleOsFull() {
+      if (isOsFull()) {
+        (document.exitFullscreen || document.webkitExitFullscreen || (() => {})).call(document);
+        return;
+      }
+      setFullscreen(true).catch(() => fallbackWebFull(false));
+    }
+
+    function jumpChapterDelta(delta) {
+      const list = chaptersList(), cur = activeChapterAt(S.now);
+      if (!cur || !list.length) return;
+      const idx = cur.index;
+      if (delta > 0 && idx < list.length - 1) fn.seek(list[idx + 1].start + 0.01);
+      if (delta < 0) fn.seek(list[Math.max(0, S.now - cur.start < 1.5 ? idx - 1 : idx)].start + 0.01);
+      const next = activeChapterAt(S.now);
+      if (next) fn.flashOsd(`${String(next.index + 1).padStart(2, '0')} ${next.title}`);
+    }
+
+    function isEditableTarget(target) {
+      if (!target) return false;
+      if (target.isContentEditable) return true;
+      if (target.tagName === 'INPUT' && target.type === 'range') return false;
+      return /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '');
+    }
+
+    function isNativeSpaceTarget(target) {
+      return Boolean(target && target.closest && target.closest('button, a'));
+    }
+
+    function handleEscapeKey(bar, e) {
+      if (bar?.classList.contains('menu-open')) {
+        fn.setOpenMenu(bar, '', true);
+        e.preventDefault();
+      } else if (sandboxState.active) { fn.exitSandbox(true); e.preventDefault(); }
+      else if (!isOsFull() && S.webFull) { setWebFull(false); e.preventDefault(); }
+    }
+
+    function toggleMuteShortcut() {
+      const next = !S.audioRt.isAllMuted();
+      S.audioRt.setMuted(next);
+      const pct = Math.round(S.audioRt.getState(S.now).volume * 100);
+      fn.flashOsd(next ? uiText('osdMuted') : uiText('osdVol', { pct }));
+    }
+
+    function toggleBgmShortcut() {
+      if (!S.audioRt.hasBgm()) return;
+      const next = !S.audioRt.getState(S.now).bgmOn;
+      S.audioRt.setBgm(next);
+      fn.flashOsd(uiText(next ? 'osdBgmOn' : 'osdBgmOff'));
+    }
+
+    function seekDeltaShortcut(stepSec) {
+      fn.seek(S.now + stepSec);
+      fn.flashOsd(`${stepSec > 0 ? '+' : ''}${stepSec}s  ${V._rt.ui.fmtTime(S.now)}`);
+    }
+
+    function stepFrameShortcut(dir) {
+      const fps = Math.max(1, Number(V.getCfg().fps) || 30);
+      fn.pause();
+      fn.seek(S.now + dir / fps, true);
+    }
+
+    function bindKeyboard(bar) {
+      const keyMap = {
+        '.': () => stepFrameShortcut(1),
+        ',': () => stepFrameShortcut(-1),
+        ']': () => jumpChapterDelta(1),
+        PageDown: () => jumpChapterDelta(1),
+        '[': () => jumpChapterDelta(-1),
+        PageUp: () => jumpChapterDelta(-1),
+        w: () => fallbackWebFull(true),
+        W: () => fallbackWebFull(true),
+        f: toggleOsFull,
+        F: toggleOsFull,
+        m: toggleMuteShortcut,
+        M: toggleMuteShortcut,
+        b: toggleBgmShortcut,
+        B: toggleBgmShortcut,
+        ArrowUp: e => { e.preventDefault(); fn.stepVolumeBy(0.05, true); },
+        ArrowDown: e => { e.preventDefault(); fn.stepVolumeBy(-0.05, true); },
+        ArrowRight: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
+        ArrowLeft: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
+      };
+      document.addEventListener('keydown', e => {
+        if (e.defaultPrevented) return;
+        if (e.key === 'Escape') { handleEscapeKey(bar, e); return; }
+        if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(e.target)) return;
+        if (e.code === 'Space') {
+          if (!isNativeSpaceTarget(e.target)) { e.preventDefault(); S.playing ? fn.pause() : fn.play(); }
+          return;
+        }
+        if (keyMap[e.key]) keyMap[e.key](e);
+      });
+    }
+
+    function resetPointerLeave() {
+      ptr.inside = false;
+      ptr.down = false;
+      ptr.nx = 0;
+      ptr.ny = 0;
+    }
+
+    function isEventOverBar(bar, target) {
+      return Boolean(bar && target && bar.contains && bar.contains(target));
+    }
+
+    function hitRect(r, cx, cy) {
+      if (r.width <= 0 || r.height <= 0) return false;
+      return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+    }
+
+    function isPointerOverBar(bar, e) {
+      if (!bar) return false;
+      if (isEventOverBar(bar, e.target)) return true;
+      return Number.isFinite(e.clientX) && hitRect(bar.getBoundingClientRect(), e.clientX, e.clientY);
+    }
+
+    function applyStagePointerCoords(e) {
+      if (RECORD || !S.stage || !Number.isFinite(e.clientX)) return;
+      const r = S.stage.getBoundingClientRect();
+      ptr.active = true;
+      ptr.rawX = (e.clientX - r.left) / r.width * (V.stageWidth || 1920);
+      ptr.rawY = (e.clientY - r.top) / r.height * (V.stageHeight || 1080);
+      if (!hitRect(r, e.clientX, e.clientY)) {
+        resetPointerLeave();
+        return;
+      }
+      const rx = clamp((e.clientX - r.left) / r.width, 0, 1);
+      const ry = clamp((e.clientY - r.top) / r.height, 0, 1);
+      ptr.inside = true;
+      ptr.x = rx * (V.stageWidth || 1920);
+      ptr.y = ry * (V.stageHeight || 1080);
+      ptr.nx = rx * 2 - 1;
+      ptr.ny = ry * 2 - 1;
+    }
+
+    function updatePointerFromEvent(bar, e) {
+      applyStagePointerCoords(e);
+      ptr.overUI = Boolean(isPointerOverBar(bar, e) || e.target?.closest?.('[data-video-ui],#search-modal,#help-modal'));
+      if (ptr.overUI) resetPointerLeave();
+    }
+
+    function showPointerUi(uiCfg) {
+      if (S.externalControls) return;
+      S.pointerInPlayer = true;
+      document.body.classList.remove('ui-keyboard');
+      fn.flashUi(uiCfg.idleHideDelay);
+    }
+
+    function wakeFromPointer(bar, uiCfg, e, force) {
+      updatePointerFromEvent(bar, e);
+      if (e.clientX < 0 || e.clientX >= innerWidth || e.clientY < 0 || e.clientY >= innerHeight) return;
+      if (!force && Math.abs(e.clientX - S.lastPtrX) < 1 && Math.abs(e.clientY - S.lastPtrY) < 1) return;
+      S.lastPtrX = e.clientX;
+      S.lastPtrY = e.clientY;
+      showPointerUi(uiCfg);
+    }
+
+    function isBarOverlayHidden(bar) {
+      const body = document.body;
+      if (!body.matches('.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]')) return false;
+      // 开播后处于暂停态时底栏保持可见，避免误拦截第一次底栏点击
+      if (body.matches('.ui-active, .scrubbing, .menu-open, .started:not(.playing):not(.ppt-mode)')) return false;
+      return !(body.classList.contains('ui-keyboard') && bar?.matches(':has(:focus-visible)'));
+    }
+
+    function bindBlindBarGuard(bar, uiCfg) {
+      if (!bar) return;
+      let blindClick = false;
+      bar.addEventListener('pointerdown', e => {
+        blindClick = isBarOverlayHidden(bar);
+        if (!blindClick) return;
+        e.stopPropagation();
+        e.preventDefault();
+        fn.flashUi(uiCfg.idleHideDelay);
+      }, true);
+      bar.addEventListener('click', e => {
+        if (!blindClick || !e.detail) return;
+        blindClick = false;
+        e.stopPropagation();
+        e.preventDefault();
+        if (S.playing && !V.pptMode) fn.pause();
+      }, true);
+    }
+
+    function clearPlayerPointer(bar, delay) {
+      S.pointerInPlayer = false;
+      ptr.active = false;
+      ptr.overUI = false;
+      S.lastPtrX = -9999;
+      S.lastPtrY = -9999;
+      resetPointerLeave();
+      fn.setOpenMenu(bar, '');
+      document.body.classList.remove('ui-keyboard');
+      if (delay > 0) fn.scheduleUiHide(delay);
+      else {
+        clearTimeout(S.idleTimer);
+        document.body.classList.remove('ui-active');
+      }
+    }
+
+    function bindIframeWake(viewport, uiCfg) {
+      const connected = new WeakSet();
+      const connect = frame => {
+        const doc = frame.contentDocument;
+        if (!doc || connected.has(doc)) return;
+        connected.add(doc);
+        let x, y;
+        doc.addEventListener('pointermove', e => {
+          if (e.clientX === x && e.clientY === y) return;
+          x = e.clientX;
+          y = e.clientY;
+          showPointerUi(uiCfg);
+        }, { capture: true, passive: true });
+        doc.addEventListener('pointerdown', () => showPointerUi(uiCfg), { capture: true, passive: true });
+      };
+      document.addEventListener('load', e => {
+        if (e.target.tagName === 'IFRAME' && viewport.contains(e.target)) connect(e.target);
+      }, true);
+      viewport.querySelectorAll('iframe').forEach(connect);
+    }
+
+    // 仅由真实交互控件与播放器自身浮层拦截舞台点击；外层纯排版容器挂 data-interactive 时不再吞掉播放/暂停
+    const STAGE_CTRL_SELECTOR = [
+      '#controls', '#hud', '#buffering-status', '#checkpoint-overlay', '.v-sandbox-bar',
+      '#search-modal', '#help-modal', '[data-video-ui]', '[data-no-stage-click]',
+      'button', 'a[href]', 'input', 'select', 'textarea', 'label', 'summary', 'details',
+      'iframe', 'video[controls]', 'audio[controls]',
+      '[role="button"]', '[role="slider"]', '[role="switch"]', '[role="tab"]', '[role="menuitem"]',
+      '[contenteditable="true"]',
+    ].join(',');
+
+    function isStageControlTarget(target) {
+      return Boolean(target && target.closest && target.closest(STAGE_CTRL_SELECTOR));
+    }
+
+    function bindIdleWake(bar, uiCfg) {
+      const viewport = document.getElementById('viewport');
+      bindBlindBarGuard(bar, uiCfg);
+      if (bar) bindIframeWake(viewport, uiCfg);
+      const wakeOnFocus = () => {
+        if (document.documentElement.matches(':hover')) showPointerUi(uiCfg);
+      };
+      const wakeOnKeyboard = e => {
+        if (!bar?.contains(e.target) || !e.target.matches(':focus-visible')) return;
+        document.body.classList.add('ui-keyboard');
+        fn.flashUi(uiCfg.idleHideDelay);
+      };
+      const clearOnLeave = e => {
+        if (e.pointerType !== 'touch') clearPlayerPointer(bar, uiCfg.leaveHideDelay);
+      };
+      const clearDown = () => { ptr.down = false; };
+      document.addEventListener('pointerenter', e => {
+        if (e.target === document || (e.target.tagName === 'IFRAME' && viewport.contains(e.target))) wakeFromPointer(bar, uiCfg, e, true);
+      }, true);
+      addEventListener('pointermove', e => wakeFromPointer(bar, uiCfg, e, false));
+      document.addEventListener('pointerleave', clearOnLeave);
+      document.addEventListener('mouseleave', clearOnLeave);
+      addEventListener('blur', () => {
+        if (document.hasFocus() && document.activeElement?.tagName === 'IFRAME') return;
+        clearPlayerPointer(bar, 0);
+      });
+      addEventListener('focus', wakeOnFocus);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) clearPlayerPointer(bar, 0);
+        else wakeOnFocus();
+      });
+      addEventListener('pointerdown', e => {
+        updatePointerFromEvent(bar, e);
+        showPointerUi(uiCfg);
+        if (ptr.inside) ptr.down = true;
+      });
+      addEventListener('pointerup', clearDown);
+      addEventListener('pointercancel', clearDown);
+      bar?.addEventListener('focusin', wakeOnKeyboard);
+      bar?.addEventListener('keydown', e => {
+        if (e.defaultPrevented || e.key === 'Enter' || e.code === 'Space' ||
+            e.target === ui.volRange || isEditableTarget(e.target)) wakeOnKeyboard(e);
+      });
+      wakeOnFocus();
+      if (!V.pptMode && stageInput('stageClick')) {
+        ui.startHint?.addEventListener('click', e => {
+          e.stopPropagation();
+          if (!S.playing) fn.play();
+        });
+        viewport.addEventListener('click', e => {
+          if (isStageControlTarget(e.target)) return;
+          if (!S.playing && fn.isInteractiveHold()) return;
+          S.playing ? fn.pause() : fn.play();
+        });
+      }
+    }
+
+    function stageInput(name) {
+      return V.getCfg().ui[name] ?? !S.externalControls;
+    }
+
+    function bindInteractiveStage(uiCfg) {
+      if (sandboxState.backEl) sandboxState.backEl.onclick = e => { e.stopPropagation(); fn.exitSandbox(true); };
+      if (!V.pptMode && uiCfg.hud) fn.bindScrubber(document.getElementById('hud'));
+      document.addEventListener('fullscreenchange', syncFullUI);
+      document.addEventListener('webkitfullscreenchange', syncFullUI);
+      addEventListener('blur', () => fn.endScrub());
+      document.addEventListener('visibilitychange', () => { if (document.hidden) fn.endScrub(); });
+      bindIdleWake(ui.bar, uiCfg);
+    }
+
+    function applyHostOverlap(letterbox, scale) {
+      if (!S.externalControls || RECORD) return;
+      const dodge = S.overlayBottom > 0 ? Math.max(0, (S.overlayBottom + 6 - letterbox) / Math.max(0.1, scale)) : 0;
+      S.stage.style.setProperty('--ctrl-dodge', Math.round(dodge) + 'px');
+    }
+
+    function fit() {
+      const vp = document.getElementById('viewport');
+      const bar = ui.bar;
+      const W = V.stageWidth || 1920, H = V.stageHeight || 1080;
+      // 默认底栏保留原有 46px 布局回退；外部栏位只使用宿主声明的实际占用。
+      const ctrlH = S.externalControls ? S.reservedBottom : ((bar && bar.offsetHeight) || 46);
+      document.body.style.setProperty('--ctrl-layout-h', ctrlH + 'px');
+      const vpW = (vp && vp.clientWidth) || innerWidth;
+      const vpH = (vp && vp.clientHeight) || innerHeight;
+      const k = Math.min(vpW / W, vpH / H);
+      const letterbox = Math.max(0, (vpH - H * k) / 2);
+      const overlap = Math.round(Math.max(0, (ctrlH + 6 - letterbox) / Math.max(0.1, k)));
+      S.stage.style.transform = `translate(-50%,-50%) scale(${k})`;
+      S.stage.style.setProperty('--ctrl-overlap', overlap + 'px');
+      applyHostOverlap(letterbox, k);
+      if (vp) vp.style.setProperty('--k', k);
+      if (bar?.dataset.menu === 'sound') fn.positionSoundMenu(bar);
+    }
+
+    Object.assign(fn, {
+      chaptersList, activeChapterAt, isOsFull, syncFullUI, setWebFull, fallbackWebFull,
+      setFullscreen, toggleOsFull, jumpChapterDelta, seekDeltaShortcut, bindKeyboard,
+      stageInput, bindInteractiveStage, fit,
+    });
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13e-player-api.js · 北向 V.player 能力暴露、__video 调试桥接与目录快照 */
+(function (V) {
+  V._rt.factories.createPlayerApi = function (ctx) {
+    const { S, fn, ui, ptr, sandboxState, RECORD, uiText, changed } = ctx;
+    const { clamp } = V.u;
+    const rt = V._rt;
+    const getUiCfg = rt.ui.getUiCfg;
+
+    function presentationUrl(mode) {
+      if (!S.catalog.ppt || RECORD || !['ppt', 'interactive'].includes(mode)) throw new RangeError('Unavailable mode: ' + mode);
+      const url = new URL(location.href);
+      for (const key of ['t', 'page', 'autoplay', '_hmr']) url.searchParams.delete(key);
+      if (mode === 'ppt') url.searchParams.set('ppt', '1');
+      else url.searchParams.delete('ppt');
+      const index = S.pptRt ? S.catalog.pages[S.pptRt.getPageNo() - 1]?.sceneIndex : V.scenes.indexOf(S.current);
+      if (index > 0) url.searchParams.set('scene', String(index));
+      else url.searchParams.delete('scene');
+      if (rt.langOverridden) {
+        const lang = V.getActiveLang();
+        if (lang && V.isSecondaryLocale(lang)) url.searchParams.set('lang', lang);
+        else url.searchParams.delete('lang');
+      }
+      return url.href;
+    }
+
+    function controlLabel(control) {
+      const fallback = control.title || control.label || control.id || '';
+      return control.labelKey ? V.t(control.labelKey, fallback, null, -1) : fallback;
+    }
+
+    function runAction(id) {
+      const action = V.controls.find(control => control.id === id && typeof control.run === 'function');
+      if (!action) throw new RangeError('Unknown player action: ' + id);
+      return action.run(V);
+    }
+
+    function localizedActions() {
+      return V.controls.filter(c => c.id && typeof c.run === 'function')
+        .map(c => ({ id: c.id, label: controlLabel(c) }));
+    }
+
+    function homeUrl(href) {
+      if (!href) return null;
+      const anchor = document.createElement('a');
+      anchor.href = href;
+      return anchor.href;
+    }
+
+    function refreshCatalog() {
+      const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
+      const lang = V.getActiveLang() || V.getBaseLang() || 'zh-CN';
+      const locales = V.getAvailableLocales();
+      const pages = S.pptRt?.getPages() || [];
+      const firstPages = new Map();
+      for (const page of pages) {
+        const k = page.chapterIndex != null ? page.chapterIndex : page.sceneIndex;
+        if (!firstPages.has(k)) firstPages.set(k, page.pageNo);
+      }
+      const chaps = fn.chaptersList();
+      S.catalog = rt.factories.freezePlayerData({
+        lang, dir: V.isRtlLang(lang) ? 'rtl' : 'ltr', strings: V.getUiStrings(),
+        locales: locales.length ? locales : [{ code: lang, label: lang }],
+        chapters: chaps.map((ch, index) => ({ id: ch.id || null, index, sceneIndex: ch.sceneIndex,
+          title: ch.title || uiText('sceneFallbackTitle', { n: index + 1 }), start: ch.start,
+          duration: ch.duration, lt: ch.lt || 0, page: firstPages.get(index) || null })),
+        pages, rates: [...uiCfg.rates], showRate: uiCfg.rate, marks: uiCfg.chapterMarks,
+        actions: localizedActions(), ppt: Boolean(cfg.ppt), webFull: uiCfg.webFull,
+        homeUrl: homeUrl(cfg.homeUrl), homeLabel: cfg.homeLabel || uiText('home'),
+      });
+      S.downloads.discover(cfg);
+      if (S.capabilities) changed(...Object.keys(S.capabilities.capabilities));
+    }
+
+    function navigateChapter(direction) {
+      if (S.pptRt) S.pptRt.jumpSceneDelta(direction);
+      else fn.jumpChapterDelta(direction);
+    }
+
+    function selectChapter(key) {
+      const chapter = typeof key === 'string' ? S.catalog.chapters.find(c => c.id === key) : S.catalog.chapters[key];
+      if (!chapter || (V.pptMode && !chapter.page)) throw new RangeError('Unavailable chapter: ' + key);
+      if (V.pptMode) { S.pptRt.goToPage(chapter.page - 1); return; }
+      // 单幕多章（一镜到底）按章节点直接定位；传统分幕沿用 goToScene 入幕 0.02 秒逻辑。
+      if (chapter.lt > 0 || S.catalog.chapters.length > V.scenes.length) {
+        const target = clamp(chapter.start + 0.02, 0, Math.max(0, V.duration - 0.001));
+        if (RECORD) fn.render(target, 0);
+        else fn.seek(target, true);
+        return;
+      }
+      goToScene(chapter.sceneIndex ?? chapter.index, { offset: 0.02 });
+    }
+
+    function setSubtitleAppearance(patch) {
+      const { size, align } = patch;
+      if (size !== undefined && !['small', 'medium', 'large'].includes(size)) throw new RangeError('Invalid subtitle size');
+      if (align !== undefined && !['left', 'center'].includes(align)) throw new RangeError('Invalid subtitle alignment');
+      rt.subtitlesRuntime.setAppearance({ size, align });
+      const value = rt.subtitlesRuntime.getAppearance();
+      rt.prefsRuntime.writeSaved(getUiCfg(V.getCfg()), { subSize: value.size, subAlign: value.align });
+      if (ui.subsMenu) fn.buildSubsMenuSelection(value);
+      fn.render(S.now);
+      changed('subtitles');
+    }
+
+    function playerState() {
+      return Object.freeze({
+        now: S.now, playing: S.playing && !S.scrubbing && !S.localeLoading,
+        ended: S.ended, sceneIndex: V.scenes.indexOf(S.current), mode: V.environment.mode,
+        sandbox: sandboxState.active, rate: S.playbackRate, buffering: S.buffering,
+        error: S.bufferingError ? uiText(S.bufferingError) : null,
+        page: S.pptRt ? S.pptRt.getPageNo() : 0, totalPages: S.pptRt ? S.pptRt.getTotalPages() : 0,
+      });
+    }
+
+    function goToScene(index, options = {}) {
+      const sceneIndex = typeof index === 'string' ? V.scenes.findIndex(sc => sc.id === index) : index;
+      const scene = V.scenes[sceneIndex];
+      if (!Number.isInteger(sceneIndex) || !scene) throw new RangeError(`Unknown scene: ${index}`);
+      const offset = options.offset === undefined ? 0.05 : Number(options.offset);
+      if (!Number.isFinite(offset)) throw new TypeError('Scene offset must be finite');
+      const target = scene.start + clamp(offset, 0, Math.max(0, scene.duration - 0.001));
+      if (options.sandbox && !V.pptMode && !RECORD) fn.tryEgg(target, options.hint || scene.title);
+      else if (RECORD) fn.render(target, 0);
+      else fn.seek(target, true);
+      return playerState();
+    }
+
+    function readAudio() {
+      const st = S.audioRt.getState(S.now);
+      return {
+        available: !RECORD && !V.pptMode, volume: st.volume, muted: st.muted,
+        hasVoice: st.hasAudio, hasBgm: st.hasBgm, blocked: st.audioBlocked,
+        voiceEnabled: st.rawVoiceOn, bgmEnabled: st.rawBgmOn, muteSelected: st.rawMuted,
+        voiceAudible: st.hasAudio && st.voiceOn, bgmAudible: st.bgmOn,
+      };
+    }
+
+    function readPlayback() {
+      return {
+        available: !RECORD && !V.pptMode, ready: S.playerReady, playRequested: S.playing,
+        advancing: S.playing && !S.scrubbing && !S.localeLoading && !S.buffering,
+        ended: S.ended, buffering: S.buffering,
+        errorCode: S.bufferingError || null, error: S.bufferingError ? uiText(S.bufferingError) : null,
+        canRetry: Boolean(S.bufferingError), sandbox: sandboxState.active,
+      };
+    }
+
+    function setInsets({ reservedBottom: reserved = 0, overlayBottom: overlay = 0 }) {
+      if (!S.externalControls) throw new DOMException('Host layout requires external controls', 'InvalidStateError');
+      if (![reserved, overlay].every(n => Number.isFinite(n) && n >= 0)) throw new RangeError('Invalid bottom inset');
+      S.reservedBottom = reserved;
+      S.overlayBottom = overlay;
+      fn.fit();
+      changed('display');
+    }
+
+    function switchPresentation(mode) {
+      const url = presentationUrl(mode);
+      if (mode === V.environment.mode) return;
+      if (!V.pptMode) fn.pause();
+      location.href = url;
+    }
+
+    function setHostLanguage(code) {
+      if (typeof code !== 'string') throw new TypeError('Expected a locale code');
+      const entry = S.catalog.locales.find(item => item.code.toLowerCase() === code.toLowerCase());
+      if (!entry && V.config.locales !== true) throw new RangeError('Unknown locale: ' + code);
+      // 动态语种会拼入课程资源路径，只允许由语言子标签构成的标识。
+      if (!/^[a-z\d]+(?:[-_][a-z\d]+)*$/i.test(code)) throw new RangeError('Invalid locale code');
+      return fn.setLang(entry?.code || code).then(lang => lang || V.getBaseLang() || 'zh-CN');
+    }
+
+    function capabilityDefinitions() {
+      return {
+        playback: { read: readPlayback, commands: {
+          play: () => V.player.play(), pause: () => V.player.pause(), replay: () => V.player.replay(),
+          retry: fn.retryPlaybackAssets,
+        } },
+        timeline: { read: () => ({ now: S.now, duration: V.duration, scrubbing: S.scrubbing, canScrub: !RECORD && !V.pptMode && !S.localeLoading }),
+          commands: { seek: t => V.player.seek(fn.requireTime(t)), beginScrub: fn.beginScrub, previewScrub: fn.previewScrub, endScrub: fn.endScrub } },
+        chapters: { read: () => ({ items: S.catalog.chapters, current: fn.activeChapterAt(S.now)?.index ?? V.scenes.indexOf(S.current), showMarks: S.catalog.marks }),
+          commands: { select: selectChapter, next: () => navigateChapter(1), previous: () => navigateChapter(-1),
+            search: query => V.search(query), openResult: t => fn.seek(fn.requireTime(t) + 0.02, true) } },
+        speed: { read: () => ({ available: S.catalog.showRate && !V.pptMode && !RECORD, rate: S.playbackRate, rates: S.catalog.rates }),
+          commands: { setRate: fn.setRate } },
+        audio: { read: readAudio, commands: { setVolume: V.setVolume, setMuted: V.setMuted,
+          setVoiceEnabled: V.setVoice, setBgmEnabled: V.setBgm, toggleVoice: S.audioRt.toggleVoiceFromMenu,
+          toggleBgm: S.audioRt.toggleBgmFromMenu, unlock: S.audioRt.unlockBlockedAudio } },
+        subtitles: { read: () => ({ visible: S.showSubs, appearanceAvailable: !V.pptMode, ...rt.subtitlesRuntime.getAppearance() }),
+          commands: { setVisible: fn.setSubs, setAppearance: setSubtitleAppearance } },
+        locale: { read: () => ({ code: S.catalog.lang, dir: S.catalog.dir, pending: S.pendingLang, options: S.catalog.locales, strings: S.catalog.strings }),
+          commands: { setLanguage: setHostLanguage } },
+        presentation: { read: () => ({ mode: V.environment.mode, canSwitch: S.catalog.ppt && !RECORD, pages: S.catalog.pages,
+          page: S.pptRt?.getPageNo() || 0 }), commands: { setMode: switchPresentation, getModeLink: presentationUrl, goToPage: p => V.player.goToPage(p),
+            next: () => V.player.nextPage(), previous: () => V.player.prevPage() } },
+        display: { read: () => ({ external: S.externalControls, reservedBottom: S.reservedBottom, overlayBottom: S.overlayBottom, webFullscreen: S.webFull,
+          canWebFullscreen: S.catalog.webFull, fullscreen: fn.isOsFull(), canFullscreen: Boolean(document.fullscreenEnabled || document.webkitFullscreenEnabled) }),
+          commands: { setInsets, setFullscreen: fn.setFullscreen, setWebFullscreen: fn.setWebFull } },
+        navigation: { read: () => ({ homeUrl: S.catalog.homeUrl, homeLabel: S.catalog.homeLabel }),
+          commands: { getDeepLink: t => V.getDeepLink(t) } },
+        downloads: { read: S.downloads.read, commands: { start: S.downloads.start, cancel: S.downloads.cancel } },
+        actions: { read: () => ({ items: S.catalog.actions }), commands: { run: runAction } },
+      };
+    }
+
+    function resolveBaseAssetUrl(rel) {
+      const tag = document.querySelector('script[src*="base/js/engine.js"]');
+      if (tag && tag.src) return new URL(rel, tag.src).toString();
+      return `./base/js/${rel}`;
+    }
+
+    async function ensureOfflinePackLib() {
+      if (globalThis.HtmlVideoOfflinePack) return globalThis.HtmlVideoOfflinePack;
+      await fn.loadOptionalScript(resolveBaseAssetUrl('offline-pack.js'));
+      if (!globalThis.HtmlVideoOfflinePack) throw new Error('Failed loading offline-pack runtime');
+      return globalThis.HtmlVideoOfflinePack;
+    }
+
+    function exposePlayer() {
+      S.downloads = rt.factories.createPlayerDownloads(ensureOfflinePackLib, () => changed('downloads'));
+      refreshCatalog();
+      S.capabilities = rt.factories.createPlayerCapabilities(capabilityDefinitions());
+      V.player = Object.freeze({
+        ...S.capabilities.capabilities,
+        play: () => { if (!V.pptMode) fn.play(); return playerState(); },
+        pause: () => { fn.pause(); return playerState(); },
+        replay: () => { if (S.pptRt) S.pptRt.goToPage(0); else fn.replay(); return playerState(); },
+        getState: playerState,
+        seek: t => { if (RECORD) fn.render(t, 0); else fn.seek(t, true); return playerState(); },
+        goToScene, tryAt: fn.tryEgg, exitSandbox: fn.exitSandbox,
+        getPptPages: () => S.pptRt?.getPages() || [],
+        goToPage(page, options) {
+          if (!S.pptRt) throw new Error('PPT mode is not active');
+          if (!Number.isInteger(page) || page < 1 || page > S.pptRt.getTotalPages()) throw new RangeError('Unknown PPT page');
+          S.pptRt.goToPage(page - 1, options);
+          return playerState();
+        },
+        nextPage: () => S.pptRt && S.pptRt.stepBy(1),
+        prevPage: () => S.pptRt && S.pptRt.stepBy(-1),
+      });
+    }
+
+    function exposeBridge(cfg) {
+      window.__video = {
+        get duration() { return V.duration; },
+        width: V.stageWidth,
+        height: V.stageHeight,
+        fps: cfg.fps || 30,
+        seek: t => (RECORD ? fn.render(t, 0) : fn.seek(t)),
+        seekVisual: t => fn.render(t, 0),
+        seekAsync: V.seekToAsync,
+        invalidate: () => { if (!RECORD && V.scenes.length) fn.render(S.now, S.idleSec, false); },
+        setRate: fn.setRate,
+        setSubs: fn.setSubs,
+        setLang: fn.setLang,
+        getLang: () => V.getActiveLang(),
+        pptMode: Boolean(V.pptMode),
+        get page() { return S.pptRt ? S.pptRt.getPageNo() : 0; },
+        get totalPages() { return S.pptRt ? S.pptRt.getTotalPages() : 0; },
+        nextPage: () => (S.pptRt ? S.pptRt.stepBy(1) + 1 : 0),
+        prevPage: () => (S.pptRt ? S.pptRt.stepBy(-1) + 1 : 0),
+        goToPage: (p, opts) => (S.pptRt ? S.pptRt.goToPage((Number(p) || 1) - 1, opts) + 1 : 0),
+        sfx: (k, o) => (V.sfx ? V.sfx(k, o) : false),
+        setVolume: v => S.audioRt.setVolume(v),
+        getVolume: () => S.audioRt.getState(S.now).volume,
+        setBgm: on => S.audioRt.setBgm(on),
+        setVoice: on => S.audioRt.setVoice(on),
+        setMuted: on => S.audioRt.setMuted(on),
+        clearSavedState: V.clearSavedState,
+        flashOsd: fn.flashOsd,
+        play: fn.play,
+        pause: fn.pause,
+        replay: fn.replay,
+        tryEgg: fn.tryEgg,
+        enterSandbox: fn.enterSandbox,
+        exitSandbox: fn.exitSandbox,
+        search: q => (V.search ? V.search(q) : []),
+        openSearch: q => (V.openSearch ? V.openSearch(q) : undefined),
+        getDeepLink: t => (V.getDeepLink ? V.getDeepLink(t) : ''),
+        resume: V.resume,
+        getSyncState: () => {
+          const a = S.audioRt.getState(S.now);
+          return {
+            now: S.now, clock: rt.clock || S.now, alive: rt.clock || S.now, idle: S.idleSec,
+            pointer: Object.assign({}, ptr), ended: S.ended, sandbox: sandboxState.active,
+            playing: S.playing, playbackRate: S.playbackRate, subsEnabled: S.showSubs,
+            sceneIndex: rt.currentSceneIdx || 0, pptMode: Boolean(V.pptMode),
+            ...(S.pptRt ? S.pptRt.getState() : {}), lang: V.getActiveLang(),
+            audioBlocked: Boolean(a.audioBlocked), volume: a.volume, muted: a.muted,
+            hasBgm: a.hasBgm, bgmEnabled: a.bgmOn, voiceEnabled: a.voiceOn,
+            audioTime: a.audioTime, drift: a.drift, seeking: a.seeking,
+            targetSeekTime: a.targetSeekTime, readyState: a.readyState, audioPaused: a.audioPaused,
+          };
+        },
+        get scenes() { return V.scenes.map(s => ({ title: s.title, start: s.start, duration: s.duration, cues: s.cues })); },
+      };
+    }
+
+    V.use({
+      id: 'builtin-player-catalog',
+      onLayout() {
+        if (!S.capabilities || S.localeLoading) return;
+        S.pptRt?.rebuildPages();
+        refreshCatalog();
+      },
+      onControlsChange() {
+        if (!S.capabilities || S.localeLoading) return;
+        S.catalog = { ...S.catalog, actions: rt.factories.freezePlayerData(localizedActions()) };
+        changed('actions');
+      },
+    });
+
+    Object.assign(fn, { controlLabel, runAction, refreshCatalog, selectChapter, setSubtitleAppearance, exposePlayer, exposeBridge });
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* core/13f-player.js · 播放器核心状态机、舞台挂载、转场沙盒、主循环与 V.start / V.boot 入口 */
 (function (V) {
   if (typeof location === 'undefined') return;
-  const { clamp, h, toggle, syncVideoClip } = V.u;
-  const getUiCfg = V._getUiCfg;
-  const makeCtrlIcon = V._makeCtrlIcon;
-  const swapBtnIcon = V._swapBtnIcon;
-  const fmtTime = V._fmtTime;
-  const fmtRate = V._fmtRate;
+  const rt = V._rt;
+  const { clamp, h, syncVideoClip } = V.u;
+  const { getUiCfg, fmtTime } = rt.ui;
 
   const params = new URLSearchParams(location.search);
   const RECORD = params.has('record') || params.has('capture');
   const DEV = params.has('dev') && !RECORD;
-  V._isRecord = RECORD;
+  rt.isRecord = RECORD;
 
-  let stage = null, current = null, now = 0, prevRenderNow = 0, playing = false;
-  let lastTs = 0, lastFrameTs = 0, ambientOffset = 0, idleSec = 0, ended = false, scrubbing = false;
   const AUDIO_BUFFERING_DELAY_MS = 300;
-  let buffering = false, bufferingError = '', waitingAssets = false, audioStallSince = 0;
-  let showSubs = !params.has('nosubs'), playbackRate = 1, loopScene = false;
-  let lastSeekTarget = -1, lastSeekAt = 0, activeCueIdx = -1;
-  let webFull = false, savedFrameStyle = null, idleTimer = 0, osdTimer = 0;
-  let pointerInPlayer = false, lastPtrX = -9999, lastPtrY = -9999;
+  let resolveReady, rejectReady;
+  const readyPromise = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  // 课程作者仍可只等待 boot()；未订阅北向接口时不产生第二个未处理的 rejection。
+  readyPromise.catch(() => {});
+  V.whenPlayerReady = () => readyPromise;
+
   const ptr = (V.pointer = V.pointer || {
     x: 960, y: 540, rawX: 960, rawY: 540, nx: 0, ny: 0, sx: 0, sy: 0, presence: 0, active: false, inside: false, down: false, overUI: false,
   });
-  let wipeState = { name: '', handler: null, dom: null };
-  const sandboxState = { active: false, entering: false, autoExitOnLast: true, returnTime: null, el: null, txtEl: null, backEl: null };
   const ui = {};
-  const cssImageDecodes = new Map();
-  let audioRt = null;
-  let pptRt = null;
-  let localeSwitch = Promise.resolve();
-  let localeLoading = false;
+  const sandboxState = { active: false, entering: false, autoExitOnLast: true, returnTime: null, el: null, txtEl: null, backEl: null };
+  const S = {
+    stage: null, current: null, now: 0, prevRenderNow: 0, playing: false,
+    lastTs: 0, lastFrameTs: 0, ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
+    buffering: false, bufferingError: '', waitingAssets: false, audioStallSince: 0,
+    showSubs: !params.has('nosubs'), playbackRate: 1, loopScene: false,
+    lastSeekTarget: -1, lastSeekAt: 0, activeCueIdx: -1,
+    webFull: false, savedFrameStyle: null, idleTimer: 0, osdTimer: 0,
+    pointerInPlayer: false, lastPtrX: -9999, lastPtrY: -9999,
+    wipeState: { name: '', handler: null, dom: null }, cssImageDecodes: new Map(),
+    audioRt: null, pptRt: null, localeSwitch: Promise.resolve(), localeLoading: false, pendingLang: null,
+    externalControls: false, playerReady: false, capabilities: null, downloads: null,
+    reservedBottom: 0, overlayBottom: 0, catalog: {}, lastScrubSeek: 0, scrubId: 0,
+  };
+  const fn = {};
+  const uiText = (key, vars) => (V.uiStr ? V.uiStr(key, vars) : key);
+  const changed = (...names) => { S.capabilities?.changed(...names); };
+  const ctx = { S, fn, ui, ptr, sandboxState, params, RECORD, DEV, uiText, changed };
 
-  function navigateModeSwitch(toPpt, sceneIdx) {
-    try {
-      const u = new URL(location.href);
-      ['t', 'page', 'autoplay', '_hmr'].forEach(k => u.searchParams.delete(k));
-      if (toPpt) u.searchParams.set('ppt', '1');
-      else u.searchParams.delete('ppt');
-      if (sceneIdx > 0) u.searchParams.set('scene', String(sceneIdx));
-      else u.searchParams.delete('scene');
-      if (V.__langOverridden && V.getActiveLang) {
-        const lang = V.getActiveLang();
-        if (lang && (!V.isSecondaryLocale || V.isSecondaryLocale(lang))) u.searchParams.set('lang', lang);
-      }
-      location.href = u.toString();
-    } catch {}
-  }
+  const assetsApi = rt.factories.createPlayerAssets(ctx);
+  rt.factories.createPlayerLocale(ctx);
+  rt.factories.createPlayerChrome(ctx);
+  rt.factories.createPlayerInput(ctx);
+  rt.factories.createPlayerApi(ctx);
 
   function ensurePptRuntime() {
-    if (pptRt || !V._createPptRuntime) return pptRt;
-    pptRt = V._createPptRuntime({
+    if (S.pptRt || !rt.factories.createPptRuntime) return S.pptRt;
+    S.pptRt = rt.factories.createPptRuntime({
       params,
-      renderAt: t => { ambientOffset = 0; render(t, 0); },
+      renderAt: t => { S.ambientOffset = 0; render(t, 0); },
       uiText,
-      makeCtrlIcon,
-      switchMode: navigateModeSwitch,
-      renderCustomControls,
-      setOpenMenu,
-      toggleOsFull,
-      fallbackWebFull,
+      makeCtrlIcon: rt.ui.makeCtrlIcon,
+      switchMode: () => V.player.presentation.setMode('interactive'),
+      stageInput: fn.stageInput,
+      selectChapter: fn.selectChapter,
+      renderCustomControls: fn.renderCustomControls,
+      setOpenMenu: fn.setOpenMenu,
+      toggleOsFull: fn.toggleOsFull,
+      fallbackWebFull: fn.fallbackWebFull,
       exitWebFullIfActive: () => {
-        if (!isOsFull() && webFull) { setWebFull(false); return true; }
+        if (!fn.isOsFull() && S.webFull) { fn.setWebFull(false); return true; }
         return false;
       },
-      bindMenuAutoClose,
+      bindMenuAutoClose: fn.bindMenuAutoClose,
     });
-    V._pptRuntime = pptRt;
-    return pptRt;
+    rt.pptRuntime = S.pptRt;
+    return S.pptRt;
   }
 
-  function buildCustomControlBtn(c, pos, uiCfg) {
-    if (typeof c.render === 'function') return c.render(h, V);
-    const title = c.title || c.label || c.id || '';
-    if (c.icon) {
-      const cls = pos === 'right' ? 'ctrl-rbtn ctrl-icon-btn' : 'ctrl-icon-btn';
-      return h('button', { class: cls, 'data-custom-ctrl': c.id || '', title, 'aria-label': title }, makeCtrlIcon(uiCfg.icons[c.icon] || c.icon));
-    }
-    return h('button', { 'data-custom-ctrl': c.id || '', title }, c.label || c.id || '');
-  }
-
-  function renderCustomControls(pos, uiCfg) {
-    return V.controls.filter(c => (c.position || 'right') === pos).map(c => {
-      const btn = buildCustomControlBtn(c, pos, uiCfg);
-      if (typeof c.onClick === 'function') btn.addEventListener('click', e => c.onClick(e, V));
-      c._el = btn;
-      return btn;
-    });
-  }
-
-  function uiText(key, vars) {
-    return V.uiStr ? V.uiStr(key, vars) : key;
-  }
-
-  function addPptxDownload(bar, cfg, uiCfg) {
-    const presentations = document.querySelectorAll('link[rel="alternate"][type="application/vnd.openxmlformats-officedocument.presentationml.presentation"][href]');
-    const byMode = new Map(Array.from(presentations, item => [item.dataset.pptxMode || 'image', item.href]));
-    const modes = ['image', 'editable'].filter(mode => byMode.has(mode));
-    if (!modes.length) return;
-    const icon = () => makeCtrlIcon(uiCfg.icons.download);
-    const label = uiText('downloadPptx');
-    const fileAttrs = mode => ({
-      href: byMode.get(mode),
-      download: `${cfg.id || 'presentation'}${mode === 'editable' ? '-editable' : ''}.pptx`,
-    });
-    const optionLabel = mode => uiText(mode === 'image' ? 'downloadPptxImage' : 'downloadPptxEditable');
-    const fullButton = bar.querySelector('[data-act="full"]');
-    if (modes.length === 1) {
-      const title = modes[0] === 'image' ? label : `${label} · ${optionLabel(modes[0])}`;
-      bar.insertBefore(h('a', { ...fileAttrs(modes[0]), class: 'ctrl-rbtn ctrl-icon-btn ctrl-pptx-download',
-        title, 'aria-label': title }, icon()), fullButton);
-      return;
-    }
-    const trigger = h('button', { type: 'button', class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'pptx-menu',
-      title: label, 'aria-label': label, 'aria-expanded': 'false' }, icon());
-    trigger.onclick = () => setOpenMenu(bar, bar.dataset.menu === 'pptx' ? '' : 'pptx');
-    const links = modes.map(mode => {
-      const link = h('a', { ...fileAttrs(mode), class: 'pptx-download-option', 'data-pptx-mode': mode }, optionLabel(mode));
-      link.onclick = () => setOpenMenu(bar, '');
-      return link;
-    });
-    bar.insertBefore(h('div', { class: 'pptx-wrap' }, trigger, h('div', { class: 'pptx-menu' }, links)), fullButton);
-  }
-
-  function resolveBaseAssetUrl(rel) {
-    const tag = document.querySelector('script[src*="base/js/engine.js"]');
-    if (tag && tag.src) return new URL(rel, tag.src).toString();
-    return `./base/js/${rel}`;
-  }
-
-  async function ensureOfflinePackLib() {
-    if (globalThis.HtmlVideoOfflinePack) return globalThis.HtmlVideoOfflinePack;
-    await loadOptionalScript(resolveBaseAssetUrl('offline-pack.js'));
-    if (!globalThis.HtmlVideoOfflinePack) throw new Error('Failed loading offline-pack runtime');
-    return globalThis.HtmlVideoOfflinePack;
-  }
-
-  function addOfflinePackDownload(bar, uiCfg) {
-    if (RECORD || location.protocol === 'file:') return;
-    const link = document.querySelector('link[rel="alternate"][data-offline-pack][href]');
-    if (!link) return;
-    const fullButton = bar.querySelector('[data-act="full"]');
-    const idleLabel = uiText('downloadOfflinePack');
-    const btn = h('button', {
-      type: 'button',
-      class: 'ctrl-rbtn ctrl-icon-btn ctrl-offline-download',
-      'data-act': 'offline-pack',
-      title: idleLabel,
-      'aria-label': idleLabel,
-    }, makeCtrlIcon(uiCfg.icons.download));
-    let activeAbort = null;
-
-    function resetBtn() {
-      activeAbort = null;
-      btn.removeAttribute('aria-busy');
-      btn.style.opacity = '';
-      btn.title = idleLabel;
-      btn.setAttribute('aria-label', idleLabel);
-    }
-
-    async function startOfflineDownload() {
-      const ctl = new AbortController();
-      activeAbort = ctl;
-      btn.setAttribute('aria-busy', 'true');
-      btn.style.opacity = '0.65';
-      try {
-        const lib = await ensureOfflinePackLib();
-        await lib.downloadOfflinePack(link.href, {
-          signal: ctl.signal,
-          onProgress(p) {
-            if (activeAbort !== ctl) return;
-            const msg = uiText('offlinePacking', { pct: p.percent });
-            btn.title = msg;
-            btn.setAttribute('aria-label', msg);
-          },
-        });
-        flashOsd(uiText('offlineDone'), 1400);
-      } catch (err) {
-        if (err && err.name === 'AbortError') flashOsd(uiText('offlineCancelled'), 1200);
-        else { console.error(err); flashOsd(uiText('offlineFailed'), 1600); }
-      } finally {
-        if (activeAbort === ctl) resetBtn();
-      }
-    }
-
-    btn.onclick = e => {
-      e.stopPropagation();
-      if (activeAbort) { activeAbort.abort(); return; }
-      startOfflineDownload();
-    };
-    bar.insertBefore(btn, fullButton);
-  }
-
-  function buildControlsBar(cfg, uiCfg) {
-    const homeTitle = cfg.homeLabel || uiText('home');
-    const homeLink = !cfg.homeUrl
-      ? null
-      : h('a', { class: 'ctrl-home ctrl-icon-btn', href: cfg.homeUrl, title: homeTitle, 'aria-label': homeTitle }, makeCtrlIcon(uiCfg.icons.home));
-    const rateLabel = uiText('rate', { rate: '1.0x' });
-    const rateWrap = uiCfg.rate
-      ? h('div', { class: 'rate-wrap' },
-          h('button', { class: 'ctrl-rbtn ctrl-icon-btn rate-trigger', 'data-act': 'rate', title: rateLabel, 'aria-label': rateLabel }, makeCtrlIcon(uiCfg.icons.rate)),
-          h('div', { class: 'rate-menu' }))
-      : null;
-    const webLabel = uiText('webEnter');
-    const pptBtn = cfg.ppt
-      ? h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'to-ppt', title: uiText('switchToPpt'), 'aria-label': uiText('switchToPpt') }, makeCtrlIcon(uiCfg.icons.pptMode))
-      : null;
-    const webFullBtn = uiCfg.webFull
-      ? h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'webfull', title: webLabel, 'aria-label': webLabel }, makeCtrlIcon(uiCfg.icons.webEnter))
-      : null;
-    const playLabel = uiText('play');
-    const subsLabel = uiText('subtitles');
-    const fullLabel = uiText('fullEnter');
-    return h('div', { id: 'controls', 'data-interactive': '1' },
-      homeLink,
-      h('button', { class: 'ctrl-icon-btn', 'data-act': 'play', 'data-state': 'paused', 'aria-pressed': 'false', title: playLabel, 'aria-label': playLabel }, makeCtrlIcon(uiCfg.icons.play)),
-      ...renderCustomControls('left', uiCfg),
-      h('span', { class: 'time' }, '0:00'),
-      h('div', { class: 'track', role: 'slider', tabindex: '0', 'aria-label': uiText('progressLabel'), 'aria-valuemin': '0' }, h('div', { class: 'fill' }), h('i', { class: 'thumb' }), h('div', { class: 'track-tip' })),
-      h('div', { class: 'chap-wrap' },
-        h('button', { class: 'chap-trigger', 'data-act': 'chap', title: uiText('chapTrigger') }, h('span', { class: 'chap-cur-txt' }), h('i', { class: 'chap-caret' }, makeCtrlIcon(uiCfg.icons.chapCaret))),
-        h('div', { class: 'chap-menu' }, h('div', { class: 'chap-menu-hd' }, uiText('chapHeader')), h('div', { class: 'chap-list' }))),
-      ...renderCustomControls('right', uiCfg),
-      rateWrap,
-      h('div', { class: 'subs-wrap' },
-        h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'subs', type: 'button', title: subsLabel, 'aria-label': subsLabel,
-          'aria-controls': 'subtitle-settings', 'aria-expanded': 'false' }, makeCtrlIcon(uiCfg.icons.subsOn)),
-        h('div', { id: 'subtitle-settings', class: 'subs-menu', role: 'group', inert: true })),
-      h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'mute', title: uiText('soundOnTip', { pct: 100 }), 'aria-label': uiText('soundLabel') }, makeCtrlIcon(uiCfg.icons.volumeOn)),
-      h('div', { class: 'sound-menu' }),
-      pptBtn,
-      webFullBtn,
-      h('button', { class: 'ctrl-rbtn ctrl-icon-btn', 'data-act': 'full', title: fullLabel, 'aria-label': fullLabel }, makeCtrlIcon(uiCfg.icons.fullEnter)));
+  function mountControls(viewport, cfg, uiCfg) {
+    if (V.pptMode) ensurePptRuntime();
+    document.body.prepend(viewport);
+    if (S.externalControls) return;
+    ui.bar = V.pptMode ? S.pptRt.buildControlsBar(cfg, uiCfg) : fn.buildControlsBar(cfg, uiCfg);
+    viewport.after(ui.bar);
   }
 
   V.mountStage = function () {
@@ -5140,7 +7261,9 @@
     if (cfg.theme && !document.documentElement.dataset.theme) document.documentElement.dataset.theme = cfg.theme;
     document.documentElement.style.setProperty('--stage-w', W + 'px');
     document.documentElement.style.setProperty('--stage-h', H + 'px');
-    document.body.classList.toggle('ctrl-overlay', uiCfg.controlsMode === 'overlay');
+    S.externalControls = params.get('controls') === 'external' || uiCfg.controlsMode === 'external';
+    document.body.classList.toggle('ctrl-external', S.externalControls);
+    document.body.classList.toggle('ctrl-overlay', !S.externalControls && uiCfg.controlsMode === 'overlay');
     document.body.classList.toggle('ppt-mode', Boolean(V.pptMode));
     if (document.getElementById('stage')) return;
 
@@ -5152,31 +7275,24 @@
     ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
     ui.retry.onclick = retryPlaybackAssets;
     ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' }, ui.bufferingText, ui.retry);
-    if (V._loading) ui.buffering.classList.add('video-loading-panel');
-    sandboxState.el = sbBar;
-    sandboxState.txtEl = sbTxt;
-    sandboxState.backEl = sbBack;
-    ui.osd = osdEl;
+    if (rt.loading) ui.buffering.classList.add('video-loading-panel');
+    sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
 
+    // #start-hint 统一为首屏及中途暂停共用的画面中央圆形播放/重播按钮
+    ui.startHint = h('div', { id: 'start-hint', role: 'button', tabindex: '0' });
+    fn.syncStartHint(cfg);
     const vp = h('div', { id: 'viewport' },
       h('div', { id: 'stage' },
         h('canvas', { id: 'gl', width: String(W), height: String(H), class: V.gl ? '' : 'is-off' }),
         h('div', { id: 'hud', 'data-interactive': '1', class: uiCfg.hud ? '' : 'is-off' }, h('div', { class: 'hud-track' }, h('i', { class: 'hud-bar' }))),
         h('div', { id: 'subs', 'data-sub-pos': 'center' },
-          h('div', { class: 'sub-lead' }),
-          h('span', { class: 'sub-speaker' }),
-          h('p', { class: 'sub-text' }, h('span', { class: 'ghost' }), h('span')),
-          h('div', { class: 'sub-tail' })),
-        sbBar,
-        h('div', { id: 'checkpoint-overlay' }),
-        h('div', { id: 'wipe' }),
+          h('div', { class: 'sub-lead' }), h('span', { class: 'sub-speaker' }),
+          h('p', { class: 'sub-text' }, h('span', { class: 'ghost' }), h('span')), h('div', { class: 'sub-tail' })),
+        sbBar, h('div', { id: 'checkpoint-overlay' }), h('div', { id: 'wipe' }),
         h('div', { id: 'safe-guide' }, h('div', { class: 'safe-action' }), h('div', { class: 'safe-sub' }, 'SUBTITLE SAFE ZONE'))),
-      osdEl,
-      ui.buffering,
-      h('div', { id: 'start-hint' }, cfg.startHint || uiText('startHint')));
+      osdEl, ui.buffering, ui.startHint);
 
-    const bar = V.pptMode ? ensurePptRuntime().buildControlsBar(cfg, uiCfg) : buildControlsBar(cfg, uiCfg);
-    document.body.prepend(vp, bar);
+    mountControls(vp, cfg, uiCfg);
   };
 
   function sceneAt(t) {
@@ -5185,37 +7301,32 @@
   }
 
   function enter(sc) {
-    if (current && current.root) current.root.remove();
-    V._videoClips.clear();
-    if (V._subtitlesRuntime && V._subtitlesRuntime.resetSceneSubLayout) {
-      V._subtitlesRuntime.resetSceneSubLayout();
-    }
+    if (S.current && S.current.root) S.current.root.remove();
+    rt.videoClips.clear();
+    rt.subtitlesRuntime?.resetSceneSubLayout?.();
     const si = V.scenes.indexOf(sc);
-    V._currentSceneIdx = si;
+    rt.currentSceneIdx = si;
     sc.root = h('div', { class: 'scene ' + (sc.cls || '') });
     sc.ctx = V.makeCtx(sc, si);
-    stage.appendChild(sc.root);
-    V._inSceneBuild = true;
-    V._inSceneUpdate = true;
+    S.stage.appendChild(sc.root);
+    rt.inSceneBuild = true;
+    rt.inSceneUpdate = true;
     try {
       sc.build(sc.root, sc.ctx);
       if (V.localizeDom) V.localizeDom(sc.root, si);
     } finally {
-      V._inSceneBuild = false;
-      V._inSceneUpdate = false;
+      rt.inSceneBuild = false;
+      rt.inSceneUpdate = false;
     }
-    current = sc;
-    if (audioRt && audioRt.syncSceneVolume) audioRt.syncSceneVolume();
+    S.current = sc;
+    if (S.audioRt && S.audioRt.syncSceneVolume) S.audioRt.syncSceneVolume();
     V.emit('onSceneEnter', { scene: sc, sceneIndex: si });
   }
 
   function findNearestCut() {
     let near = 999, cutSc = null;
     for (const sc of V.scenes) {
-      if (sc.start > 0 && Math.abs(now - sc.start) < Math.abs(near)) {
-        near = now - sc.start;
-        cutSc = sc;
-      }
+      if (sc.start > 0 && Math.abs(S.now - sc.start) < Math.abs(near)) { near = S.now - sc.start; cutSc = sc; }
     }
     return { near, cutSc };
   }
@@ -5226,39 +7337,34 @@
   }
 
   function runTransition() {
-    if (current && current.root) {
-      current.root.style.transform = '';
-      current.root.style.opacity = '';
-    }
+    if (S.current && S.current.root) { S.current.root.style.transform = ''; S.current.root.style.opacity = ''; }
     if (V.pptMode) return;
     const box = document.getElementById('wipe');
     if (!box || V.scenes.length < 2) return;
-    const cfg = V.getCfg();
-    const { near, cutSc } = findNearestCut();
+    const cfg = V._cfgSnapshot(), { near, cutSc } = findNearestCut();
     const name = (cutSc && cutSc.transition) || cfg.transition || 'fade';
     const handler = V.transitions[name] || V.transitions.fade;
     if (!handler) return;
-    if (wipeState.name !== name) {
+    if (S.wipeState.name !== name) {
       box.innerHTML = '';
-      wipeState = { name, handler, dom: handler.mount ? handler.mount(box, cfg) : {} };
+      S.wipeState = { name, handler, dom: handler.mount ? handler.mount(box, cfg) : {} };
     }
-    handler.update(wipeState.dom, near, resolveCutDur(cutSc, cfg, handler), current, cfg);
+    handler.update(S.wipeState.dom, near, resolveCutDur(cutSc, cfg, handler), S.current, cfg);
   }
 
   function updateHud() {
     const el = document.getElementById('hud');
     if (!el || el.classList.contains('is-off') || !(V.duration > 0)) return;
     const steps = Math.max(400, (V.stageWidth || 1920) * 2);
-    const q = Math.round(clamp(now / V.duration) * steps) / steps;
-    el.querySelector('.hud-bar').style.width = (q * 100).toFixed(4) + '%';
+    el.querySelector('.hud-bar').style.width = ((Math.round(clamp(S.now / V.duration) * steps) / steps) * 100).toFixed(4) + '%';
   }
 
   function syncSceneVideoClips(lt) {
-    const tick = V._renderTick || 0;
-    for (const clip of V._videoClips) {
+    const tick = rt.renderTick || 0;
+    for (const clip of rt.videoClips) {
       if (!clip.isConnected) continue;
       if (clip._vclip && clip._vclip._syncedTick === tick) continue;
-      syncVideoClip(clip, lt, playing && !scrubbing && !localeLoading);
+      syncVideoClip(clip, lt, S.playing && !S.scrubbing && !S.localeLoading);
     }
   }
 
@@ -5283,10 +7389,7 @@
   function exitSandbox(seekBack = true) {
     const ret = sandboxState.returnTime;
     setSandboxActiveDom(false);
-    if (seekBack && ret != null) {
-      seek(ret);
-      pause();
-    }
+    if (seekBack && ret != null) { seek(ret); pause(); }
   }
 
   function enterSandbox(opts = {}) {
@@ -5310,209 +7413,106 @@
   }
 
   function replay() {
-    ambientOffset = 0;
-    idleSec = 0;
+    S.ambientOffset = 0; S.idleSec = 0;
     exitSandbox(false);
     V.resetCheckpoints();
-    seek(0);
-    play();
+    seek(0); play();
   }
 
   function isInteractiveHold() {
     if (sandboxState.active) return true;
-    if (!ended || !current) return false;
-    const cfg = V.getCfg();
-    return Boolean(current.live || current.interactiveEnd || cfg.interactiveEnd);
+    if (!S.ended || !S.current) return false;
+    const cfg = V._cfgSnapshot();
+    return Boolean(S.current.live || S.current.interactiveEnd || cfg.interactiveEnd);
   }
 
   function shouldContinueSceneAtEnd(sc, idle) {
-    if (!ended || idle <= 0 || !sc.live || sc.freezeTimelineAtEnd) return false;
+    if (!S.ended || idle <= 0 || !sc.live || sc.freezeTimelineAtEnd) return false;
     return sc === V.scenes[V.scenes.length - 1];
   }
 
   function syncSceneCtxAndEndState(sc, idle) {
-    ended = !playing && now >= V.duration - 0.01;
-    document.body.classList.toggle('is-ended', ended);
-    if (sandboxState.active && !sandboxState.entering && sandboxState.autoExitOnLast && sc === V.scenes[V.scenes.length - 1]) {
-      setSandboxActiveDom(false);
-    }
-    if (sc !== current) enter(sc);
-    sc.ctx.clock = V._clock;
-    sc.ctx.alive = V._clock;
-    sc.ctx.sceneClock = V._clock - sc.start;
+    S.ended = !S.playing && S.now >= V.duration - 0.01;
+    document.body.classList.toggle('is-ended', S.ended);
+    if (sandboxState.active && !sandboxState.entering && sandboxState.autoExitOnLast && sc === V.scenes[V.scenes.length - 1]) setSandboxActiveDom(false);
+    if (sc !== S.current) enter(sc);
+    sc.ctx.clock = rt.clock;
+    sc.ctx.alive = rt.clock;
+    sc.ctx.sceneClock = rt.clock - sc.start;
     sc.ctx.idle = idle;
-    sc.ctx.playing = playing && !scrubbing && !localeLoading;
-    sc.ctx.ended = ended;
+    sc.ctx.playing = S.playing && !S.scrubbing && !S.localeLoading;
+    sc.ctx.ended = S.ended;
     sc.ctx.pointer = ptr;
     sc.ctx.frame = V.getFrameState();
   }
 
   function runSceneUpdate(sc, lt, idle) {
-    V._renderTick = (V._renderTick || 0) + 1;
-    V._isPlaying = playing && !scrubbing && !localeLoading;
-    V._inSceneUpdate = true;
-    try {
-      sc.update(shouldContinueSceneAtEnd(sc, idle) ? lt + idle : lt, sc.ctx);
-    } finally {
-      V._inSceneUpdate = false;
-    }
+    rt.renderTick = (rt.renderTick || 0) + 1;
+    rt.isPlaying = S.playing && !S.scrubbing && !S.localeLoading;
+    rt.inSceneUpdate = true;
+    try { sc.update(shouldContinueSceneAtEnd(sc, idle) ? lt + idle : lt, sc.ctx); }
+    finally { rt.inSceneUpdate = false; }
   }
 
   function publishFrame(sc, clock, idle, precise) {
-    ended = !playing && now >= V.duration - 0.01;
-    V._frameRuntime.begin(sc, V.scenes.indexOf(sc), now, clock, idle, {
-      playing: playing && !scrubbing && !localeLoading, ended, buffering, subsEnabled: showSubs, isRecord: RECORD, precise,
+    S.ended = !S.playing && S.now >= V.duration - 0.01;
+    rt.frameRuntime.begin(sc, V.scenes.indexOf(sc), S.now, clock, idle, {
+      playing: S.playing && !S.scrubbing && !S.localeLoading, ended: S.ended, buffering: S.buffering,
+      subsEnabled: S.showSubs, isRecord: RECORD, precise,
     });
   }
 
   function syncPlaybackFrame() {
-    const previous = V.getFrameState();
-    const active = playing && !scrubbing && !localeLoading;
-    if (!current || !previous || (previous.playing === active && previous.ended === ended)) return;
-    publishFrame(current, previous.clock, idleSec, true);
-    syncSceneCtxAndEndState(current, idleSec);
-    V._isPlaying = active;
-    if (!RECORD) V._frameRuntime.preview(V.getFrameState());
+    const previous = V.getFrameState(), active = S.playing && !S.scrubbing && !S.localeLoading;
+    if (!S.current || !previous || (previous.playing === active && previous.ended === S.ended)) return;
+    publishFrame(S.current, previous.clock, S.idleSec, true);
+    syncSceneCtxAndEndState(S.current, S.idleSec);
+    rt.isPlaying = active;
+    if (!RECORD) rt.frameRuntime.preview(V.getFrameState());
   }
 
   function completeFrameUI() {
     if (RECORD) return;
-    updateUI();
-    V._frameRuntime.preview(V.getFrameState());
+    fn.updateUI();
+    rt.frameRuntime.preview(V.getFrameState());
   }
 
   function render(t, nextIdle, precise = true) {
     if (!V.scenes.length || !Number.isFinite(t)) return;
-    const idle = RECORD ? 0 : (nextIdle === undefined ? idleSec : nextIdle);
-    idleSec = idle;
-    const prevT = prevRenderNow;
-    now = clamp(t, 0, V.duration - 0.001);
-    const clock = RECORD ? now : now + ambientOffset;
-    prevRenderNow = now;
-    V._now = now;
-    V._clock = clock;
-    if (RECORD || V.pptMode) V._checkpointsRuntime.syncRecordCheckpoints(now);
-    const sc = sceneAt(now);
+    const idle = RECORD ? 0 : (nextIdle === undefined ? S.idleSec : nextIdle);
+    S.idleSec = idle;
+    const prevT = S.prevRenderNow;
+    S.now = clamp(t, 0, V.duration - 0.001);
+    const clock = RECORD ? S.now : S.now + S.ambientOffset;
+    S.prevRenderNow = S.now;
+    rt.now = S.now; rt.clock = clock;
+    if (RECORD || V.pptMode) rt.checkpointsRuntime.syncRecordCheckpoints(S.now);
+    const sc = sceneAt(S.now);
     publishFrame(sc, clock, idle, precise);
     syncSceneCtxAndEndState(sc, idle);
-    const lt = now - sc.start;
-    const idx = V.scenes.indexOf(sc);
+    const lt = S.now - sc.start, idx = V.scenes.indexOf(sc);
 
     runTransition();
-    if (V.gl && V.gl.ready) V.gl.render(now, clock);
+    if (V.gl && V.gl.ready) V.gl.render(S.now, clock);
     updateHud();
-    stage.style.setProperty('--tg', ((clock % 6) / 6) * 150);
-    stage.style.setProperty('--anim-t', (-clock).toFixed(3) + 's');
-    document.body.classList.toggle('started', now > 0.05);
-    const videoCue = V.pptMode ? null : V._subtitlesRuntime.prepareVideoCue(sc, lt);
+    S.stage.style.setProperty('--tg', ((clock % 6) / 6) * 150);
+    S.stage.style.setProperty('--anim-t', (-clock).toFixed(3) + 's');
+    document.body.classList.toggle('started', S.now > 0.05);
+    const videoCue = V.pptMode ? null : rt.subtitlesRuntime.prepareVideoCue(sc, lt);
     runSceneUpdate(sc, lt, idle);
     syncSceneVideoClips(lt);
-    activeCueIdx = V._subtitlesRuntime.updateSubs(sc, idx, lt, now, clock, showSubs, videoCue);
-    V._layersRuntime.updateLayers(sc, idx, lt, now, activeCueIdx >= 0);
-    if (!RECORD && !V.pptMode) V._checkpointsRuntime.checkSceneCheckpoints(sc, idx, prevT, now, { isRecord: false, playing, scrubbing, pause, play });
-    const aState = audioRt ? audioRt.getState(now) : { hasAudio: false, muted: false, voiceOn: true, volume: 1 };
+    S.activeCueIdx = rt.subtitlesRuntime.updateSubs(sc, idx, lt, S.now, clock, S.showSubs, videoCue);
+    rt.layersRuntime.updateLayers(sc, idx, lt, S.now, S.activeCueIdx >= 0);
+    if (!RECORD && !V.pptMode) rt.checkpointsRuntime.checkSceneCheckpoints(sc, idx, prevT, S.now, { isRecord: false, playing: S.playing, scrubbing: S.scrubbing, pause, play });
+    const aState = S.audioRt ? S.audioRt.getState(S.now) : { hasAudio: false, muted: false, voiceOn: true, volume: 1 };
     V.emit('onRender', {
-      frame: V.getFrameState(),
-      now, clock, alive: clock, idle, ended, prevT, lt, scene: sc, sceneIndex: idx, activeCueIdx,
-      playing, scrubbing, buffering, sandbox: sandboxState.active, pointer: ptr,
-      hasAudio: aState.hasAudio, isRecord: RECORD, muted: aState.muted, voiceOn: aState.voiceOn !== false, volume: aState.volume,
+      frame: V.getFrameState(), now: S.now, clock, alive: clock, idle, ended: S.ended, prevT, lt,
+      scene: sc, sceneIndex: idx, activeCueIdx: S.activeCueIdx, playing: S.playing, scrubbing: S.scrubbing,
+      buffering: S.buffering, sandbox: sandboxState.active, pointer: ptr, hasAudio: aState.hasAudio,
+      isRecord: RECORD, muted: aState.muted, voiceOn: aState.voiceOn !== false, volume: aState.volume,
     });
     completeFrameUI();
-  }
-
-  function scheduleUiHide(ms) {
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => document.body.classList.remove('ui-active'), ms);
-  }
-
-  function flashUi(ms = 1500) {
-    if (document.hidden || !document.hasFocus()) return;
-    document.body.classList.add('ui-active');
-    scheduleUiHide(ms);
-  }
-
-  function flashOsd(text, ms = 680) {
-    const uiCfg = getUiCfg(V.getCfg());
-    if (RECORD || !uiCfg.osd || !ui.osd || !text) return;
-    ui.osd.textContent = text;
-    ui.osd.classList.add('is-show');
-    clearTimeout(osdTimer);
-    osdTimer = setTimeout(() => { if (ui.osd) ui.osd.classList.remove('is-show'); }, ms);
-  }
-  V.flashOsd = flashOsd;
-
-  function syncVolumeSliderUI(st) {
-    const pct = st.muted ? 0 : Math.round(st.volume * 100);
-    if (ui.volRange) {
-      ui.volRange.value = String(pct);
-      ui.volRange.style.setProperty('--vol-pct', pct + '%');
-    }
-    if (ui.volVal) ui.volVal.textContent = pct + '%';
-  }
-
-  function syncSoundLabelsUI(st) {
-    if (ui.volRange) ui.volRange.setAttribute('aria-label', uiText('volAria'));
-    if (ui.soundVoiceTxt) ui.soundVoiceTxt.textContent = uiText('voiceItem');
-    if (ui.soundBgmTxt) ui.soundBgmTxt.textContent = uiText('bgmItem');
-    if (ui.soundMuteTxt) ui.soundMuteTxt.textContent = st.hasBgm ? uiText('muteAllItem') : uiText('muteItem');
-    if (!ui.langItems) return;
-    const active = ((V.getActiveLang && V.getActiveLang()) || (V.getBaseLang && V.getBaseLang()) || '').toLowerCase();
-    ui.langItems.forEach(({ el, code }) => toggle(el, 'on', code.toLowerCase() === active));
-  }
-
-  function syncSoundMenuUI() {
-    if (!audioRt) return;
-    const st = audioRt.getState(now);
-    if (ui.mute) {
-      const icons = getUiCfg(V.getCfg()).icons;
-      const [key, label] = audioRt.resolveSoundBtnSpec();
-      ui.mute.classList.toggle('is-off', st.muted);
-      ui.mute.classList.toggle('is-blocked', Boolean(st.audioBlocked && !st.muted));
-      ui.mute.dataset.soundMode = key;
-      swapBtnIcon(ui.mute, key, icons[key], label);
-    }
-    syncVolumeSliderUI(st);
-    syncSoundLabelsUI(st);
-    if (ui.soundVoice) { ui.soundVoice.hidden = !st.hasBgm; toggle(ui.soundVoice, 'on', st.voiceOn); }
-    if (ui.soundBgm) { ui.soundBgm.hidden = !st.hasBgm; toggle(ui.soundBgm, 'on', st.bgmOn); }
-    if (ui.soundSepBgm) ui.soundSepBgm.hidden = !st.hasBgm;
-    if (ui.soundAllMute) toggle(ui.soundAllMute, 'on', st.muted);
-  }
-
-  function stepVolumeBy(delta, showOsd = true) {
-    if (!audioRt) return;
-    const cur = audioRt.getState(now);
-    const base = cur.muted && cur.volume <= 0.001 ? 0 : cur.volume;
-    const next = Math.round(clamp(base + delta, 0, 1) * 100) / 100;
-    audioRt.setVolume(next);
-    if (!showOsd) return;
-    const pct = Math.round(next * 100);
-    flashOsd(pct <= 0 ? uiText('osdMutedZero') : uiText('osdVol', { pct }));
-  }
-
-  function bindVolumeWheel(el) {
-    if (!el || el._wheelBound) return;
-    el._wheelBound = true;
-    el.addEventListener('wheel', e => {
-      if (!e.deltaY) return;
-      e.preventDefault();
-      e.stopPropagation();
-      stepVolumeBy(e.deltaY < 0 ? 0.05 : -0.05, true);
-    }, { passive: false });
-  }
-
-  function checkSceneLoop(nextT) {
-    if (!loopScene || !current) return false;
-    const scEnd = current.start + current.duration - 0.03;
-    if (now > scEnd || nextT < scEnd) return false;
-    seek(current.start + 0.02);
-    return true;
-  }
-
-  function finishPlayback() {
-    render(V.duration - 0.001, 0);
-    pause();
-    V.emit('onEnded', { duration: V.duration, scene: current });
+    changed('playback', 'timeline', 'chapters', 'presentation');
   }
 
   function dampAxis(cur, target, k) {
@@ -5521,20 +7521,20 @@
   }
 
   function syncStagePointerVars() {
-    if (RECORD || !stage) return;
+    if (RECORD || !S.stage) return;
     const sig = `${ptr.sx.toFixed(4)}|${ptr.sy.toFixed(4)}|${ptr.presence.toFixed(4)}|${Math.round(ptr.x)}|${Math.round(ptr.y)}|${ptr.inside ? 1 : 0}`;
-    if (stage._ptrSig === sig) return;
-    stage._ptrSig = sig;
-    stage.style.setProperty('--ptr-x', ptr.sx.toFixed(4));
-    stage.style.setProperty('--ptr-y', ptr.sy.toFixed(4));
-    stage.style.setProperty('--ptr-px', Math.round(ptr.x) + 'px');
-    stage.style.setProperty('--ptr-py', Math.round(ptr.y) + 'px');
-    stage.style.setProperty('--ptr-inside', ptr.inside ? '1' : '0');
-    stage.style.setProperty('--ptr-presence', ptr.presence.toFixed(4));
+    if (S.stage._ptrSig === sig) return;
+    S.stage._ptrSig = sig;
+    S.stage.style.setProperty('--ptr-x', ptr.sx.toFixed(4));
+    S.stage.style.setProperty('--ptr-y', ptr.sy.toFixed(4));
+    S.stage.style.setProperty('--ptr-px', Math.round(ptr.x) + 'px');
+    S.stage.style.setProperty('--ptr-py', Math.round(ptr.y) + 'px');
+    S.stage.style.setProperty('--ptr-inside', ptr.inside ? '1' : '0');
+    S.stage.style.setProperty('--ptr-presence', ptr.presence.toFixed(4));
   }
 
   function stepPointerSmoothing(dt) {
-    if (RECORD || !stage) return;
+    if (RECORD || !S.stage) return;
     const k = dt > 0 ? 1 - Math.exp(-dt * 12) : 0.25;
     ptr.sx = dampAxis(ptr.sx, ptr.inside ? ptr.nx : 0, k);
     ptr.sy = dampAxis(ptr.sy, ptr.inside ? ptr.ny : 0, k);
@@ -5542,1550 +7542,236 @@
     syncStagePointerVars();
   }
 
-  function isDocHidden() {
-    return typeof document !== 'undefined' && Boolean(document.hidden);
-  }
-
   function shouldTickAmbientPause(sc) {
-    if (RECORD || isDocHidden() || !sc) return false;
+    if (RECORD || (typeof document !== 'undefined' && document.hidden) || !sc) return false;
     if (sc.live) return true;
-    const uiCfg = getUiCfg(V.getCfg());
+    const uiCfg = getUiCfg(V._cfgSnapshot());
     return uiCfg.livePause !== false && sc.livePause !== false;
   }
 
   function setBuffering(value, error = '') {
-    const centered = Boolean(value && (error || waitingAssets));
-    document.body.classList.toggle('is-buffering-center', centered);
-    if (buffering === value && bufferingError === error) return;
-    buffering = value;
-    bufferingError = error;
+    document.body.classList.toggle('is-buffering-center', Boolean(value && (error || S.waitingAssets)));
+    if (S.buffering === value && S.bufferingError === error) return;
+    S.buffering = value; S.bufferingError = error;
+    changed('playback');
     document.body.classList.toggle('is-buffering', value);
-    if (ui.bufferingText) {
-      ui.bufferingText.textContent = error
-        ? (V._loading ? uiText('loadingFailed') : error)
-        : (value ? uiText(V._loading ? 'loading' : 'buffering') : '');
-    }
+    fn.syncBufferingText();
     if (ui.retry) ui.retry.hidden = !error;
   }
 
   function retryPlaybackAssets() {
-    audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
-    audioRt?.retry();
-    V._frameRuntime.retryActive().catch(() => {});
+    if (!S.bufferingError) return;
+    S.audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
+    S.audioRt?.retry();
+    rt.frameRuntime.retryActive().catch(() => {});
     setBuffering(true);
-    render(now);
+    render(S.now);
   }
 
   function syncAssetAvailability() {
-    const source = V._frameRuntime.readiness();
-    const error = audioRt.hasError() ? uiText('narrationFailed') : (source.failed ? uiText('visualFailed') : '');
-    const next = source.waiting || Boolean(error), previous = waitingAssets;
-    waitingAssets = next;
+    const source = rt.frameRuntime.readiness();
+    const error = S.audioRt.hasError() ? 'narrationFailed' : (source.failed ? 'visualFailed' : '');
+    const next = source.waiting || Boolean(error), previous = S.waitingAssets;
+    S.waitingAssets = next;
     if (next || previous) setBuffering(next, error);
-    if (next && !previous) audioRt.pausePlayback();
-    if (!next && previous && playing && !scrubbing) {
-      audioRt.seekTracks(now);
-      audioRt.startPlayback();
-      lastTs = performance.now();
+    if (next && !previous) S.audioRt.pausePlayback();
+    if (!next && previous && S.playing && !S.scrubbing) {
+      S.audioRt.seekTracks(S.now);
+      S.audioRt.startPlayback();
+      S.lastTs = performance.now();
     }
   }
 
   function renderBufferingFrame(rawDt) {
-    if (!shouldTickAmbientPause(current)) return;
-    ambientOffset += rawDt;
-    render(now, 0, false);
+    if (!shouldTickAmbientPause(S.current)) return;
+    S.ambientOffset += rawDt;
+    render(S.now, 0, false);
   }
 
   function advanceAudioClock(ts, rawDt) {
-    const mTime = audioRt.tickMasterClock();
-    lastTs = ts;
+    const mTime = S.audioRt.tickMasterClock();
+    S.lastTs = ts;
     if (mTime != null) {
-      audioStallSince = 0;
-      setBuffering(false);
-      if (checkSceneLoop(mTime)) return;
-      if (mTime >= V.duration - 0.01) finishPlayback();
+      S.audioStallSince = 0; setBuffering(false);
+      if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && mTime >= S.current.start + S.current.duration - 0.03) {
+        seek(S.current.start + 0.02); return;
+      }
+      if (mTime >= V.duration - 0.01) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
       else render(mTime, 0, false);
       return;
     }
-    const audioWaiting = audioRt.canUseMasterClock();
-    if (!audioWaiting) audioStallSince = 0;
-    else if (!audioStallSince) audioStallSince = ts;
-    setBuffering(audioWaiting && ts - audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
+    const audioWaiting = S.audioRt.canUseMasterClock();
+    if (!audioWaiting) S.audioStallSince = 0;
+    else if (!S.audioStallSince) S.audioStallSince = ts;
+    setBuffering(audioWaiting && ts - S.audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
     renderBufferingFrame(rawDt);
   }
 
   function advanceWallClock(ts) {
-    audioStallSince = 0;
-    setBuffering(false);
-    const dt = Math.min(0.1, (ts - lastTs) / 1000) * playbackRate;
-    lastTs = ts;
-    if (checkSceneLoop(now + dt)) return;
-    if (audioRt) audioRt.syncWithWallClock(now);
-    if (now + dt >= V.duration - 0.002) finishPlayback();
-    else render(now + dt, 0, false);
-  }
-
-  function stepAmbientIdle(rawDt) {
-    if (!shouldTickAmbientPause(current)) return;
-    ambientOffset += rawDt;
-    idleSec += rawDt;
-    render(now, idleSec, false);
+    S.audioStallSince = 0; setBuffering(false);
+    const dt = Math.min(0.1, (ts - S.lastTs) / 1000) * S.playbackRate;
+    S.lastTs = ts;
+    if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && S.now + dt >= S.current.start + S.current.duration - 0.03) {
+      seek(S.current.start + 0.02); return;
+    }
+    if (S.audioRt) S.audioRt.syncWithWallClock(S.now);
+    if (S.now + dt >= V.duration - 0.002) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
+    else render(S.now + dt, 0, false);
   }
 
   function frame(ts) {
-    const rawDt = lastFrameTs > 0 ? clamp((ts - lastFrameTs) / 1000, 0, 0.1) : 0;
-    lastFrameTs = ts;
-    if (V._frameRuntime.isHeld()) { lastTs = ts; requestAnimationFrame(frame); return; }
+    const rawDt = S.lastFrameTs > 0 ? clamp((ts - S.lastFrameTs) / 1000, 0, 0.1) : 0;
+    S.lastFrameTs = ts;
+    if (rt.frameRuntime.isHeld()) { S.lastTs = ts; requestAnimationFrame(frame); return; }
     stepPointerSmoothing(rawDt);
     syncAssetAvailability();
-    if (localeLoading) {
-      lastTs = ts;
-    } else if (V.pptMode && pptRt) {
-      stepAmbientIdle(rawDt);
-    } else if (scrubbing) {
-      lastTs = ts;
-      renderBufferingFrame(rawDt);
-    } else if (playing) {
-      if (waitingAssets) { lastTs = ts; renderBufferingFrame(rawDt); }
-      else if (audioRt && audioRt.canUseMasterClock()) advanceAudioClock(ts, rawDt);
+    if (S.localeLoading) S.lastTs = ts;
+    else if (V.pptMode && S.pptRt) { if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); } }
+    else if (S.scrubbing) { S.lastTs = ts; renderBufferingFrame(rawDt); }
+    else if (S.playing) {
+      if (S.waitingAssets) { S.lastTs = ts; renderBufferingFrame(rawDt); }
+      else if (S.audioRt && S.audioRt.canUseMasterClock()) advanceAudioClock(ts, rawDt);
       else advanceWallClock(ts);
-    } else {
-      stepAmbientIdle(rawDt);
-    }
+    } else if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); }
     requestAnimationFrame(frame);
   }
 
-  function positionSoundMenu(bar) {
-    if (!ui.soundMenu || !ui.mute || !bar) return;
-    const barRect = bar.getBoundingClientRect();
-    const btnRect = ui.mute.getBoundingClientRect();
-    if (!barRect.width || !btnRect.width) return;
-    const menuW = ui.soundMenu.offsetWidth || 176;
-    const center = btnRect.left - barRect.left + btnRect.width / 2;
-    const left = clamp(center - menuW / 2, 8, Math.max(8, barRect.width - menuW - 8));
-    ui.soundMenu.style.left = Math.round(left) + 'px';
-  }
-
-  function blurMenuInput(bar) {
-    const ae = document.activeElement;
-    if (ae && bar.contains(ae) && ae.tagName === 'INPUT') ae.blur();
-  }
-
-  function restoreMenuFocus(bar, menu) {
-    const trigger = {
-      chap: '.chap-trigger', rate: '.rate-trigger', sound: '[data-act=mute]',
-      subs: '[data-act=subs]', pptx: '[data-act=pptx-menu]',
-    }[menu];
-    if (trigger) bar.querySelector(trigger)?.focus();
-  }
-
-  function setOpenMenu(bar, which, restoreFocus = false) {
-    if (!bar) return;
-    const prev = bar.dataset.menu || '';
-    const mode = which || '';
-    if (restoreFocus) restoreMenuFocus(bar, prev);
-    if (mode === 'sound') positionSoundMenu(bar);
-    bar.dataset.menu = mode;
-    bar.classList.toggle('menu-open', Boolean(mode));
-    bar.classList.toggle('chap-open', mode === 'chap');
-    bar.classList.toggle('rate-open', mode === 'rate');
-    bar.classList.toggle('sound-open', mode === 'sound');
-    bar.querySelector('[data-act="pptx-menu"]')?.setAttribute('aria-expanded', String(mode === 'pptx'));
-    ui.subs?.setAttribute('aria-expanded', String(mode === 'subs'));
-    if (ui.subsMenu) ui.subsMenu.inert = mode !== 'subs';
-    document.body.classList.toggle('menu-open', Boolean(mode));
-    if (prev && !mode) {
-      blurMenuInput(bar);
-      scheduleUiHide(getUiCfg(V.getCfg()).idleHideDelay);
-    }
-  }
-
   function play() {
-    if (V._loading?.isActive?.()) return;
-    if (now >= V.duration - 0.01) {
-      ambientOffset = 0;
-      idleSec = 0;
-      V.resetCheckpoints();
-      seek(0);
-    }
+    if (rt.loading?.isActive?.()) return;
+    if (S.now >= V.duration - 0.01) { S.ambientOffset = 0; S.idleSec = 0; V.resetCheckpoints(); seek(0); }
     setSandboxActiveDom(false);
-    ended = false;
-    idleSec = 0;
+    S.ended = false; S.idleSec = 0;
     document.body.classList.remove('is-ended');
-    V._checkpointsRuntime.closeCheckpointOverlay();
-    setOpenMenu(document.getElementById('controls'), '');
-    playing = true;
-    audioStallSince = 0;
-    setBuffering(false);
-    lastTs = performance.now();
+    rt.checkpointsRuntime.closeCheckpointOverlay();
+    fn.setOpenMenu(ui.bar, '');
+    S.playing = true; S.audioStallSince = 0; setBuffering(false);
+    S.lastTs = performance.now();
     syncAssetAvailability();
-    if (audioRt && !waitingAssets && !scrubbing) audioRt.startPlayback();
+    if (S.audioRt && !S.waitingAssets && !S.scrubbing) S.audioRt.startPlayback();
     document.body.classList.add('playing');
     syncPlaybackFrame();
-    V.emit('onPlay', { now, playing: true });
-    if (!RECORD) {
-      scheduleUiHide(getUiCfg(V.getCfg()).idleHideDelay);
-      updateUI();
-    }
+    changed('playback');
+    V.emit('onPlay', { now: S.now, playing: true });
+    if (!RECORD) { fn.scheduleUiHide(getUiCfg(V._cfgSnapshot()).idleHideDelay); fn.updateUI(); }
   }
 
   function pause() {
-    playing = false;
-    audioStallSince = 0;
-    setBuffering(false);
-    idleSec = 0;
-    ended = now >= V.duration - 0.01;
+    S.playing = false; S.audioStallSince = 0; setBuffering(false); S.idleSec = 0;
+    S.ended = S.now >= V.duration - 0.01;
     document.body.classList.remove('playing');
-    document.body.classList.toggle('is-ended', ended);
-    if (audioRt) audioRt.pausePlayback();
-    for (const clip of V._videoClips) if (clip.pause) clip.pause();
+    document.body.classList.toggle('is-ended', S.ended);
+    if (S.audioRt) S.audioRt.pausePlayback();
+    for (const clip of rt.videoClips) if (clip.pause) clip.pause();
     syncPlaybackFrame();
-    V.emit('onPause', { now, ended, playing: false });
-    if (!RECORD) {
-      if (pointerInPlayer) flashUi(getUiCfg(V.getCfg()).idleHideDelay);
-      updateUI();
-    }
-  }
-
-  function syncRateMenuSelection() {
-    if (!ui.rateItems) return;
-    ui.rateItems.forEach(({ el, rate }) => toggle(el, 'on', Math.abs(rate - playbackRate) < 0.01));
-  }
-
-  function syncRateBtnUI() {
-    if (!ui.rate) return;
-    const isNormal = Math.abs(playbackRate - 1) < 0.01;
-    const txt = fmtRate(playbackRate);
-    const label = uiText('rate', { rate: txt });
-    ui.rate.classList.toggle('on', !isNormal);
-    ui.rate.classList.toggle('ctrl-icon-btn', isNormal);
-    if (isNormal) {
-      swapBtnIcon(ui.rate, 'rate', getUiCfg(V.getCfg()).icons.rate, label);
-      return;
-    }
-    ui.rate.title = label;
-    ui.rate.setAttribute('aria-label', label);
-    if (ui.rate._icoKey !== txt) {
-      ui.rate._icoKey = txt;
-      ui.rate.textContent = txt;
-    }
+    changed('playback');
+    V.emit('onPause', { now: S.now, ended: S.ended, playing: false });
+    if (!RECORD) { if (S.pointerInPlayer) fn.flashUi(getUiCfg(V._cfgSnapshot()).idleHideDelay); fn.updateUI(); }
   }
 
   function setRate(rate) {
-    playbackRate = clamp(Number(rate) || 1, 0.25, 4);
-    V._playbackRate = playbackRate;
-    if (audioRt) audioRt.setRate(playbackRate);
-    syncRateBtnUI();
-    syncRateMenuSelection();
-    V.emit('onRateChange', playbackRate);
+    S.playbackRate = clamp(Number(rate) || 1, 0.25, 4);
+    rt.playbackRate = S.playbackRate;
+    if (S.audioRt) S.audioRt.setRate(S.playbackRate);
+    fn.syncRateBtnUI(); fn.syncRateMenuSelection();
+    changed('speed'); V.emit('onRateChange', S.playbackRate);
   }
 
   function setSubs(nextOn) {
-    showSubs = Boolean(nextOn);
-    document.body.classList.toggle('nosubs', !showSubs);
-    syncSubsBtnUI();
-    render(now);
-    V.emit('onSubsChange', showSubs);
-  }
-
-  function isRedundantSeek(target, ts) {
-    return Math.abs(target - lastSeekTarget) < 0.015 && Math.abs(target - now) < 0.015 && ts - lastSeekAt < 250;
+    S.showSubs = Boolean(nextOn);
+    document.body.classList.toggle('nosubs', !S.showSubs);
+    fn.syncSubsBtnUI(); render(S.now);
+    changed('subtitles'); V.emit('onSubsChange', S.showSubs);
   }
 
   function seek(t, force = false) {
     if (!Number.isFinite(t)) return;
-    if (V.pptMode && pptRt && !pptRt.isInternalRender()) {
-      pptRt.seekToNearestPage(t);
-      return;
-    }
-    const target = clamp(t, 0, V.duration - 0.001);
-    const ts = performance.now();
-    if (!force && isRedundantSeek(target, ts)) return;
-    lastTs = ts;
-    idleSec = 0;
-    audioStallSince = 0;
-    if (!waitingAssets && !bufferingError) setBuffering(false);
-    lastSeekTarget = target;
-    lastSeekAt = ts;
-    if (V._checkpointsRuntime && V._checkpointsRuntime.onSeek) V._checkpointsRuntime.onSeek(target);
+    if (V.pptMode && S.pptRt && !S.pptRt.isInternalRender()) { S.pptRt.seekToNearestPage(t); return; }
+    const target = clamp(t, 0, V.duration - 0.001), ts = performance.now();
+    if (!force && Math.abs(target - S.lastSeekTarget) < 0.015 && Math.abs(target - S.now) < 0.015 && ts - S.lastSeekAt < 250) return;
+    S.lastTs = ts; S.idleSec = 0; S.audioStallSince = 0;
+    if (!S.waitingAssets && !S.bufferingError) setBuffering(false);
+    S.lastSeekTarget = target; S.lastSeekAt = ts;
+    rt.checkpointsRuntime?.onSeek?.(target);
     V.emit('onBeforeSeek', target);
     render(target, 0);
     V.emit('onSeek', target);
-    if (audioRt) audioRt.seekTracks(now);
-  }
-
-  function mountHudTicks(uiCfg) {
-    const hudTrack = document.querySelector('#hud .hud-track');
-    if (!hudTrack) return;
-    hudTrack.querySelectorAll('.hud-tick').forEach(n => n.remove());
-    if (!uiCfg.chapterMarks || V.duration <= 0) return;
-    V.scenes.forEach((sc, i) => {
-      if (i > 0) hudTrack.appendChild(h('i', { class: 'hud-tick', style: `left:${((sc.start / V.duration) * 100).toFixed(3)}%` }));
-    });
-  }
-
-  function mountTrackMarks(track, uiCfg) {
-    if (!track) return;
-    track.querySelectorAll('.mark').forEach(n => n.remove());
-    if (!uiCfg.chapterMarks || V.duration <= 0) return;
-    const refNode = track.querySelector('.thumb');
-    V.scenes.forEach((sc, i) => {
-      if (i <= 0) return;
-      const pct = ((sc.start / V.duration) * 100).toFixed(3);
-      track.insertBefore(h('i', { class: 'mark', style: `left:${pct}%` }), refNode);
-    });
-  }
-
-  function bindTrackHoverHint(track) {
-    if (!track) return;
-    const tip = track.querySelector('.track-tip');
-    track.addEventListener('pointermove', e => {
-      if (!tip || V.duration <= 0) return;
-      const rect = track.getBoundingClientRect();
-      const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width));
-      const t = ratio * V.duration;
-      const sc = sceneAt(t);
-      const idx = V.scenes.indexOf(sc);
-      tip.textContent = sc ? `${String(idx + 1).padStart(2, '0')} · ${sc.title} · ${fmtTime(t)}` : fmtTime(t);
-      const half = (tip.offsetWidth || 96) / 2;
-      const x = clamp(ratio * rect.width, half, Math.max(half, rect.width - half));
-      tip.style.left = `${Math.round(x)}px`;
-      tip.classList.add('is-show');
-    });
-    const hideTip = () => { if (tip) tip.classList.remove('is-show'); };
-    track.addEventListener('pointerleave', hideTip);
-    track.addEventListener('pointercancel', hideTip);
-  }
-
-  function buildChapters(bar) {
-    const list = bar.querySelector('.chap-list'), trig = bar.querySelector('.chap-trigger');
-    ui.chapLabel = bar.querySelector('.chap-cur-txt');
-    if (!list || !trig) return;
-    ui.lastChapter = -1;
-    list.innerHTML = '';
-    ui.chapItems = V.scenes.map((sc, i) => {
-      const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(i + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, fmtTime(sc.start)));
-      item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); seek(sc.start + 0.02); if (!e.detail) trig.focus(); };
-      list.appendChild(item);
-      return item;
-    });
-    trig.onclick = e => {
-      e.stopPropagation();
-      setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap');
-    };
-  }
-
-  function buildRateMenu(bar, uiCfg) {
-    const menu = bar.querySelector('.rate-menu'), trig = bar.querySelector('.rate-trigger');
-    if (!menu || !trig) return;
-    menu.innerHTML = '';
-    ui.rateItems = uiCfg.rates.map(r => {
-      const el = h('button', { type: 'button', class: 'rate-item' }, h('span', null, fmtRate(r)), h('i', null, '✓'));
-      el.onclick = e => { e.stopPropagation(); setRate(r); setOpenMenu(bar, ''); if (!e.detail) trig.focus(); };
-      menu.appendChild(el);
-      return { el, rate: r };
-    });
-    syncRateMenuSelection();
-    trig.onclick = e => {
-      e.stopPropagation();
-      setOpenMenu(bar, bar.dataset.menu === 'rate' ? '' : 'rate');
-    };
-  }
-
-  function appendSoundLangItems(menu, bar) {
-    const locales = V.getAvailableLocales ? V.getAvailableLocales() : [];
-    ui.langItems = [];
-    if (locales.length <= 1) return;
-    menu.appendChild(h('div', { class: 'sound-sep sound-lang-sep' }));
-    ui.langItems = locales.map(entry => {
-      const el = h('div', { class: 'sound-item sound-lang-item', 'data-lang': entry.code }, h('span', null, entry.label), h('i', null, '✓'));
-      el.onclick = e => {
-        e.stopPropagation();
-        setOpenMenu(bar, '');
-        setLang(entry.code);
-      };
-      menu.appendChild(el);
-      return { el, code: entry.code };
-    });
-  }
-
-  function buildSoundMenu(bar) {
-    const menu = bar.querySelector('.sound-menu');
-    ui.soundMenu = menu;
-    if (!menu) return;
-    menu.innerHTML = '';
-    ui.volRange = h('input', { class: 'sound-vol-range', type: 'range', min: '0', max: '100', step: '1', value: '100', 'aria-label': uiText('volAria') });
-    ui.volVal = h('span', { class: 'sound-vol-val' }, '100%');
-    const volRow = h('div', { class: 'sound-vol-row' }, ui.volRange, ui.volVal);
-    volRow.onclick = e => e.stopPropagation();
-    ui.volRange.oninput = () => audioRt.setVolume(Number(ui.volRange.value) / 100);
-    ui.soundVoiceTxt = h('span', null, uiText('voiceItem'));
-    ui.soundBgmTxt = h('span', null, uiText('bgmItem'));
-    ui.soundVoice = h('div', { class: 'sound-item', 'data-sound': 'voice' }, ui.soundVoiceTxt, h('i', null, '✓'));
-    ui.soundBgm = h('div', { class: 'sound-item', 'data-sound': 'bgm' }, ui.soundBgmTxt, h('i', null, '✓'));
-    ui.soundSepBgm = h('div', { class: 'sound-sep' });
-    ui.soundMuteTxt = h('span', null, uiText('muteAllItem'));
-    ui.soundAllMute = h('div', { class: 'sound-item', 'data-sound': 'mute' }, ui.soundMuteTxt, h('i', null, '✓'));
-    ui.soundVoice.onclick = e => { e.stopPropagation(); audioRt.toggleVoiceFromMenu(); };
-    ui.soundBgm.onclick = e => { e.stopPropagation(); audioRt.toggleBgmFromMenu(); };
-    ui.soundAllMute.onclick = e => { e.stopPropagation(); audioRt.setMuted(!audioRt.isAllMuted()); };
-    menu.append(volRow, h('div', { class: 'sound-sep' }), ui.soundVoice, ui.soundBgm, ui.soundSepBgm, ui.soundAllMute);
-    appendSoundLangItems(menu, bar);
-    bindVolumeWheel(menu);
-    syncSoundMenuUI();
-  }
-
-  function bindMenuAutoClose(bar) {
-    const chapWrap = bar.querySelector('.chap-wrap');
-    const rateWrap = bar.querySelector('.rate-wrap');
-    const pptxWrap = bar.querySelector('.pptx-wrap');
-    const subsWrap = bar.querySelector('.subs-wrap');
-    addEventListener('pointerdown', e => {
-      const inChap = chapWrap && chapWrap.contains(e.target);
-      const inRate = rateWrap && rateWrap.contains(e.target);
-      const inSound = (ui.mute && ui.mute.contains(e.target)) || (ui.soundMenu && ui.soundMenu.contains(e.target));
-      if (!inChap && !inRate && !inSound && !pptxWrap?.contains(e.target) && !subsWrap?.contains(e.target)) setOpenMenu(bar, '');
-    });
-  }
-
-  function bindScrubber(el) {
-    if (!el) return;
-    el.addEventListener('pointerdown', e => {
-      e.stopPropagation();
-      e.preventDefault();
-      const startX = e.clientX;
-      let dragged = false, uncommittedT = null, lastAudioSeekTs = performance.now();
-      scrubbing = true;
-      audioRt?.pausePlayback();
-      document.body.classList.add('scrubbing');
-      if (el.setPointerCapture) el.setPointerCapture(e.pointerId);
-      const toTime = cx => {
-        const rect = el.getBoundingClientRect();
-        return clamp((cx - rect.left) / Math.max(1, rect.width)) * V.duration;
-      };
-      seek(toTime(e.clientX));
-      const mv = ev => {
-        if (!dragged && Math.abs(ev.clientX - startX) < 3) return;
-        dragged = true;
-        const t = toTime(ev.clientX), ts = performance.now();
-        if (ts - lastAudioSeekTs > 120) { lastAudioSeekTs = ts; uncommittedT = null; seek(t); }
-        else { uncommittedT = t; render(t); }
-      };
-      const up = () => {
-        if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-        scrubbing = false;
-        document.body.classList.remove('scrubbing');
-        seek(uncommittedT == null ? now : uncommittedT, true);
-        syncAssetAvailability();
-        if (playing && !waitingAssets) audioRt?.startPlayback();
-        removeEventListener('pointermove', mv);
-        removeEventListener('pointerup', up);
-        removeEventListener('pointercancel', up);
-        removeEventListener('blur', up);
-        document.removeEventListener('visibilitychange', endHiddenDrag);
-      };
-      const endHiddenDrag = () => { if (document.hidden) up(); };
-      addEventListener('pointermove', mv);
-      addEventListener('pointerup', up);
-      addEventListener('pointercancel', up);
-      addEventListener('blur', up);
-      document.addEventListener('visibilitychange', endHiddenDrag);
-    });
-  }
-
-  function isOsFull() { return Boolean(document.fullscreenElement || document.webkitFullscreenElement); }
-
-  function syncParentFrameFull(on) {
-    try {
-      const frameEl = window.frameElement;
-      if (!frameEl) return;
-      if (on) {
-        savedFrameStyle = frameEl.getAttribute('style');
-        frameEl.style.cssText += ';position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;max-width:none !important;max-height:none !important;z-index:2147483647 !important;border:0 !important;border-radius:0 !important;margin:0 !important;';
-      } else if (savedFrameStyle === null) frameEl.removeAttribute('style');
-      else frameEl.setAttribute('style', savedFrameStyle);
-    } catch {}
-  }
-
-  function setBtnIcon(btn, cacheKey, iconSpec, title, active) {
-    if (!btn || !btn.classList.contains('ctrl-icon-btn')) return;
-    btn.classList.toggle('on', active);
-    swapBtnIcon(btn, cacheKey, iconSpec, title);
-  }
-
-  function syncFullUI() {
-    const osOn = isOsFull();
-    const icons = getUiCfg(V.getCfg()).icons;
-    document.body.classList.toggle('os-full', osOn);
-    document.body.classList.toggle('web-full', webFull);
-    setBtnIcon(ui.webfull, webFull ? 'webExit' : 'webEnter', webFull ? icons.webExit : icons.webEnter, uiText(webFull ? 'webExit' : 'webEnter'), webFull);
-    setBtnIcon(ui.full, osOn ? 'fullExit' : 'fullEnter', osOn ? icons.fullExit : icons.fullEnter, uiText(osOn ? 'fullExit' : 'fullEnter'), osOn);
-    scheduleUiHide(getUiCfg(V.getCfg()).idleHideDelay);
-    fit();
-  }
-
-  function setWebFull(on) {
-    webFull = Boolean(on);
-    syncParentFrameFull(webFull);
-    syncFullUI();
-    try { window.parent.postMessage({ type: 'video:webfull', active: webFull }, '*'); } catch {}
-  }
-
-  function fallbackWebFull(toggleMode) {
-    if (ui.webfull) setWebFull(toggleMode ? !webFull : true);
-  }
-
-  function toggleOsFull() {
-    if (isOsFull()) {
-      (document.exitFullscreen || document.webkitExitFullscreen || (() => {})).call(document);
-      return;
-    }
-    const req = document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen;
-    if (!req) { fallbackWebFull(true); return; }
-    const p = req.call(document.documentElement);
-    if (p && p.catch) p.catch(() => fallbackWebFull(false));
-  }
-
-  function jumpChapterDelta(delta) {
-    if (!current) return;
-    const idx = V.scenes.indexOf(current);
-    if (delta > 0 && idx < V.scenes.length - 1) seek(V.scenes[idx + 1].start + 0.01);
-    if (delta < 0) seek(V.scenes[Math.max(0, now - current.start < 1.5 ? idx - 1 : idx)].start + 0.01);
-    if (current) flashOsd(`${String(V.scenes.indexOf(current) + 1).padStart(2, '0')} · ${current.title}`);
-  }
-
-  function isEditableTarget(target) {
-    if (!target) return false;
-    if (target.isContentEditable) return true;
-    if (target.tagName === 'INPUT' && target.type === 'range') return false;
-    return /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '');
-  }
-
-  function isNativeSpaceTarget(target) {
-    return Boolean(target && target.closest && target.closest('button, a'));
-  }
-
-  function handleEscapeKey(bar, e) {
-    if (bar?.classList.contains('menu-open')) {
-      setOpenMenu(bar, '', true);
-      e.preventDefault();
-    } else if (sandboxState.active) { exitSandbox(true); e.preventDefault(); }
-    else if (!isOsFull() && webFull) { setWebFull(false); e.preventDefault(); }
-  }
-
-  function toggleMuteShortcut() {
-    const next = !audioRt.isAllMuted();
-    audioRt.setMuted(next);
-    const pct = Math.round(audioRt.getState(now).volume * 100);
-    flashOsd(next ? uiText('osdMuted') : uiText('osdVol', { pct }));
-  }
-
-  function toggleBgmShortcut() {
-    if (!audioRt.hasBgm()) return;
-    const next = !audioRt.getState(now).bgmOn;
-    audioRt.setBgm(next);
-    flashOsd(uiText(next ? 'osdBgmOn' : 'osdBgmOff'));
-  }
-
-  function seekDeltaShortcut(stepSec) {
-    seek(now + stepSec);
-    flashOsd(`${stepSec > 0 ? '+' : ''}${stepSec}s · ${fmtTime(now)}`);
-  }
-
-  function stepFrameShortcut(dir) {
-    const fps = Math.max(1, Number(V.getCfg().fps) || 30);
-    pause();
-    seek(now + dir / fps, true);
-  }
-
-  function bindKeyboard(bar) {
-    const keyMap = {
-      '.': () => stepFrameShortcut(1),
-      ',': () => stepFrameShortcut(-1),
-      ']': () => jumpChapterDelta(1),
-      PageDown: () => jumpChapterDelta(1),
-      '[': () => jumpChapterDelta(-1),
-      PageUp: () => jumpChapterDelta(-1),
-      w: () => fallbackWebFull(true),
-      W: () => fallbackWebFull(true),
-      f: toggleOsFull,
-      F: toggleOsFull,
-      m: toggleMuteShortcut,
-      M: toggleMuteShortcut,
-      b: toggleBgmShortcut,
-      B: toggleBgmShortcut,
-      ArrowUp: e => { e.preventDefault(); stepVolumeBy(0.05, true); },
-      ArrowDown: e => { e.preventDefault(); stepVolumeBy(-0.05, true); },
-      ArrowRight: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
-      ArrowLeft: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
-    };
-    document.addEventListener('keydown', e => {
-      if (e.defaultPrevented) return;
-      if (e.key === 'Escape') { handleEscapeKey(bar, e); return; }
-      if (e.ctrlKey || e.metaKey || e.altKey || isEditableTarget(e.target)) return;
-      if (e.code === 'Space') {
-        if (!isNativeSpaceTarget(e.target)) { e.preventDefault(); playing ? pause() : play(); }
-        return;
-      }
-      if (keyMap[e.key]) keyMap[e.key](e);
-    });
-  }
-
-  function resetPointerLeave() {
-    ptr.inside = false;
-    ptr.down = false;
-    ptr.nx = 0;
-    ptr.ny = 0;
-  }
-
-  function isEventOverBar(bar, target) {
-    return Boolean(bar && target && bar.contains && bar.contains(target));
-  }
-
-  function hitRect(r, cx, cy) {
-    if (r.width <= 0 || r.height <= 0) return false;
-    return cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
-  }
-
-  function isPointerOverBar(bar, e) {
-    if (!bar) return false;
-    if (isEventOverBar(bar, e.target)) return true;
-    return Number.isFinite(e.clientX) && hitRect(bar.getBoundingClientRect(), e.clientX, e.clientY);
-  }
-
-  function applyStagePointerCoords(e) {
-    if (RECORD || !stage || !Number.isFinite(e.clientX)) return;
-    const r = stage.getBoundingClientRect();
-    ptr.active = true;
-    ptr.rawX = (e.clientX - r.left) / r.width * (V.stageWidth || 1920);
-    ptr.rawY = (e.clientY - r.top) / r.height * (V.stageHeight || 1080);
-    if (!hitRect(r, e.clientX, e.clientY)) {
-      resetPointerLeave();
-      return;
-    }
-    const rx = clamp((e.clientX - r.left) / r.width, 0, 1);
-    const ry = clamp((e.clientY - r.top) / r.height, 0, 1);
-    ptr.inside = true;
-    ptr.x = rx * (V.stageWidth || 1920);
-    ptr.y = ry * (V.stageHeight || 1080);
-    ptr.nx = rx * 2 - 1;
-    ptr.ny = ry * 2 - 1;
-  }
-
-  function updatePointerFromEvent(bar, e) {
-    applyStagePointerCoords(e);
-    ptr.overUI = Boolean(isPointerOverBar(bar, e) || e.target?.closest?.('[data-video-ui],#search-modal,#help-modal'));
-    if (ptr.overUI) resetPointerLeave();
-  }
-
-  function showPointerUi(uiCfg) {
-    pointerInPlayer = true;
-    document.body.classList.remove('ui-keyboard');
-    flashUi(uiCfg.idleHideDelay);
-  }
-
-  function wakeFromPointer(bar, uiCfg, e, force) {
-    updatePointerFromEvent(bar, e);
-    if (e.clientX < 0 || e.clientX >= innerWidth || e.clientY < 0 || e.clientY >= innerHeight) return;
-    if (!force && Math.abs(e.clientX - lastPtrX) < 1 && Math.abs(e.clientY - lastPtrY) < 1) return;
-    lastPtrX = e.clientX;
-    lastPtrY = e.clientY;
-    showPointerUi(uiCfg);
-  }
-
-  function isBarOverlayHidden(bar) {
-    const body = document.body;
-    if (!body.matches('.ctrl-overlay, .web-full, .os-full, [data-video-host-fullscreen]')) return false;
-    if (body.matches('.ui-active, .scrubbing, .menu-open')) return false;
-    return !(body.classList.contains('ui-keyboard') && bar?.matches(':has(:focus-visible)'));
-  }
-
-  function bindBlindBarGuard(bar, uiCfg) {
-    if (!bar) return;
-    let blindClick = false;
-    bar.addEventListener('pointerdown', e => {
-      blindClick = isBarOverlayHidden(bar);
-      if (!blindClick) return;
-      e.stopPropagation();
-      e.preventDefault();
-      flashUi(uiCfg.idleHideDelay);
-    }, true);
-    bar.addEventListener('click', e => {
-      if (!blindClick || !e.detail) return;
-      blindClick = false;
-      e.stopPropagation();
-      e.preventDefault();
-      if (playing && !V.pptMode) pause();
-    }, true);
-  }
-
-  function clearPlayerPointer(bar, delay) {
-    pointerInPlayer = false;
-    ptr.active = false;
-    ptr.overUI = false;
-    lastPtrX = -9999;
-    lastPtrY = -9999;
-    resetPointerLeave();
-    setOpenMenu(bar, '');
-    document.body.classList.remove('ui-keyboard');
-    if (delay > 0) scheduleUiHide(delay);
-    else {
-      clearTimeout(idleTimer);
-      document.body.classList.remove('ui-active');
-    }
-  }
-
-  function bindIframeWake(viewport, uiCfg) {
-    const connected = new WeakSet();
-    const connect = frame => {
-      const doc = frame.contentDocument;
-      if (!doc || connected.has(doc)) return;
-      connected.add(doc);
-      let x, y;
-      doc.addEventListener('pointermove', e => {
-        if (e.clientX === x && e.clientY === y) return;
-        x = e.clientX;
-        y = e.clientY;
-        showPointerUi(uiCfg);
-      }, { capture: true, passive: true });
-      doc.addEventListener('pointerdown', () => showPointerUi(uiCfg), { capture: true, passive: true });
-    };
-    document.addEventListener('load', e => {
-      if (e.target.tagName === 'IFRAME' && viewport.contains(e.target)) connect(e.target);
-    }, true);
-    viewport.querySelectorAll('iframe').forEach(connect);
-  }
-
-  function bindIdleWake(bar, uiCfg) {
-    const viewport = document.getElementById('viewport');
-    bindBlindBarGuard(bar, uiCfg);
-    bindIframeWake(viewport, uiCfg);
-    const wakeOnFocus = () => {
-      if (document.documentElement.matches(':hover')) showPointerUi(uiCfg);
-    };
-    const wakeOnKeyboard = e => {
-      if (!bar?.contains(e.target) || !e.target.matches(':focus-visible')) return;
-      document.body.classList.add('ui-keyboard');
-      flashUi(uiCfg.idleHideDelay);
-    };
-    const clearOnLeave = e => {
-      if (e.pointerType !== 'touch') clearPlayerPointer(bar, uiCfg.leaveHideDelay);
-    };
-    const clearDown = () => { ptr.down = false; };
-    document.addEventListener('pointerenter', e => {
-      if (e.target === document || (e.target.tagName === 'IFRAME' && viewport.contains(e.target))) wakeFromPointer(bar, uiCfg, e, true);
-    }, true);
-    addEventListener('pointermove', e => wakeFromPointer(bar, uiCfg, e, false));
-    document.addEventListener('pointerleave', clearOnLeave);
-    document.addEventListener('mouseleave', clearOnLeave);
-    addEventListener('blur', () => {
-      if (document.hasFocus() && document.activeElement?.tagName === 'IFRAME') return;
-      clearPlayerPointer(bar, 0);
-    });
-    addEventListener('focus', wakeOnFocus);
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) clearPlayerPointer(bar, 0);
-      else wakeOnFocus();
-    });
-    addEventListener('pointerdown', e => {
-      updatePointerFromEvent(bar, e);
-      showPointerUi(uiCfg);
-      if (ptr.inside) ptr.down = true;
-    });
-    addEventListener('pointerup', clearDown);
-    addEventListener('pointercancel', clearDown);
-    bar?.addEventListener('focusin', wakeOnKeyboard);
-    bar?.addEventListener('keydown', e => {
-      if (e.defaultPrevented || e.key === 'Enter' || e.code === 'Space' ||
-          e.target === ui.volRange || isEditableTarget(e.target)) wakeOnKeyboard(e);
-    });
-    wakeOnFocus();
-    if (!V.pptMode) {
-      viewport.addEventListener('click', e => {
-        if (e.target.closest('[data-interactive]')) return;
-        if (!playing && isInteractiveHold()) return;
-        playing ? pause() : play();
-      });
-    }
-  }
-
-  function syncPlayBtnUI() {
-    if (!ui.play) return;
-    const state = playing ? 'playing' : (ended ? 'ended' : 'paused');
-    const key = playing ? 'pause' : (ended ? 'replay' : 'play');
-    const label = uiText(key);
-    const icons = getUiCfg(V.getCfg()).icons;
-    if (ui.play.dataset.state === state && ui.play.getAttribute('aria-label') === label && ui.play._playIcon === icons[key]) return;
-    ui.play._playIcon = icons[key];
-    ui.play.dataset.state = state;
-    ui.play.setAttribute('aria-pressed', String(playing));
-    swapBtnIcon(ui.play, key, icons[key], label);
-  }
-
-  function syncSubsBtnUI() {
-    if (!ui.subs) return;
-    const icons = getUiCfg(V.getCfg()).icons;
-    const key = showSubs ? 'subsOn' : 'subsOff';
-    ui.subs.classList.toggle('is-off', !showSubs);
-    ui.subsToggle.checked = showSubs;
-    swapBtnIcon(ui.subs, key, icons[key], uiText('subtitles'));
-  }
-
-  function subtitleItem(input, label) {
-    return h('label', { class: 'sound-item' }, input, h('span', null, uiText(label)), h('i', { 'aria-hidden': 'true' }, '✓'));
-  }
-
-  function subtitleOptions(key, label, options) {
-    const chosen = V._subtitlesRuntime.getAppearance()[key];
-    const fields = options.map(([value, text]) => {
-      const input = h('input', { type: 'radio', name: `subtitle-${key}`, value, checked: value === chosen });
-      input.onchange = () => {
-        V._subtitlesRuntime.setAppearance({ [key]: value });
-        const { size, align } = V._subtitlesRuntime.getAppearance();
-        V._prefsRuntime.writeSaved(getUiCfg(V.getCfg()), { subSize: size, subAlign: align });
-        render(now);
-      };
-      return subtitleItem(input, text);
-    });
-    return h('fieldset', null, h('legend', null, uiText(label)), h('div', { class: 'subs-options' }, fields));
-  }
-
-  function buildSubsMenu() {
-    ui.subsToggle = h('input', { type: 'checkbox', checked: showSubs });
-    ui.subsToggle.onchange = () => setSubs(ui.subsToggle.checked);
-    ui.subsMenu.setAttribute('aria-label', uiText('subtitleSettings'));
-    ui.subsMenu.replaceChildren(
-      subtitleItem(ui.subsToggle, 'subtitleShow'),
-      h('div', { class: 'sound-sep' }),
-      subtitleOptions('size', 'subtitleSize', [['small', 'subtitleSmall'], ['medium', 'subtitleMedium'], ['large', 'subtitleLarge']]),
-      h('div', { class: 'sound-sep' }),
-      subtitleOptions('align', 'subtitleAlign', [['left', 'subtitleLeft'], ['center', 'subtitleCenter']]));
-  }
-
-  function buildPptUI(cfg, uiCfg) {
-    const bar = document.getElementById('controls');
-    addPptxDownload(bar, cfg, uiCfg);
-    addOfflinePackDownload(bar, uiCfg);
-    ui.webfull = bar.querySelector('[data-act=webfull]');
-    ui.full = bar.querySelector('[data-act=full]');
-    pptRt.init(bar, uiCfg);
-    if (ui.webfull) ui.webfull.onclick = () => setWebFull(!webFull);
-    if (ui.full) ui.full.onclick = toggleOsFull;
-    document.addEventListener('fullscreenchange', syncFullUI);
-    document.addEventListener('webkitfullscreenchange', syncFullUI);
-    bindIdleWake(bar, uiCfg);
-  }
-
-  function buildUI(uiCfg) {
-    const bar = document.getElementById('controls');
-    const track = bar.querySelector('.track');
-    ui.track = track;
-    track.setAttribute('aria-valuemax', String(V.duration));
-    track.onkeydown = e => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
-      if (direction) seekDeltaShortcut(direction * (e.shiftKey ? 1 : 5));
-      else if (e.key === 'Home' || e.key === 'End') seek(e.key === 'Home' ? 0 : V.duration, true);
-      else return;
-      e.preventDefault();
-    };
-    const hudEl = document.getElementById('hud');
-    ui.play = bar.querySelector('[data-act=play]');
-    ui.fill = bar.querySelector('.fill');
-    ui.thumb = bar.querySelector('.thumb');
-    ui.time = bar.querySelector('.time');
-    ui.rate = bar.querySelector('[data-act=rate]');
-    ui.subs = bar.querySelector('[data-act=subs]');
-    ui.subsMenu = bar.querySelector('.subs-menu');
-    ui.mute = bar.querySelector('[data-act=mute]');
-    ui.toPpt = bar.querySelector('[data-act=to-ppt]');
-    ui.webfull = bar.querySelector('[data-act=webfull]');
-    ui.full = bar.querySelector('[data-act=full]');
-
-    ui.play.onclick = () => (playing ? pause() : play());
-    mountTrackMarks(track, uiCfg);
-    bindScrubber(track);
-    bindTrackHoverHint(track);
-    if (hudEl && !hudEl.classList.contains('is-off')) bindScrubber(hudEl);
-    buildChapters(bar);
-    buildRateMenu(bar, uiCfg);
-    buildSubsMenu();
-    ui.subs.onclick = () => setOpenMenu(bar, bar.dataset.menu === 'subs' ? '' : 'subs');
-    buildSoundMenu(bar);
-    bindMenuAutoClose(bar);
-
-    syncRateBtnUI();
-    syncSubsBtnUI();
-    syncSoundMenuUI();
-    bindVolumeWheel(ui.mute);
-    ui.mute.onclick = e => {
-      e.stopPropagation();
-      if (audioRt && audioRt.consumeRecentUnlock && audioRt.consumeRecentUnlock()) {
-        const pct = Math.round(audioRt.getState(now).volume * 100);
-        flashOsd(uiText('osdVol', { pct }));
-        return;
-      }
-      setOpenMenu(bar, bar.dataset.menu === 'sound' ? '' : 'sound');
-    };
-    if (ui.toPpt) ui.toPpt.onclick = e => { e.stopPropagation(); pause(); navigateModeSwitch(true, Math.max(0, V.scenes.indexOf(current))); };
-    addOfflinePackDownload(bar, uiCfg);
-    if (ui.webfull) ui.webfull.onclick = () => setWebFull(!webFull);
-    ui.full.onclick = toggleOsFull;
-    if (sandboxState.backEl) {
-      sandboxState.backEl.onclick = e => { e.stopPropagation(); exitSandbox(true); };
-    }
-    document.addEventListener('fullscreenchange', syncFullUI);
-    document.addEventListener('webkitfullscreenchange', syncFullUI);
-    bindKeyboard(bar);
-    bindIdleWake(bar, uiCfg);
-  }
-
-  function syncProgressUI() {
-    const pct = clamp(now / V.duration) * 100 + '%';
-    if (ui.lastProgress !== pct) {
-      ui.fill.style.width = pct;
-      if (ui.thumb) ui.thumb.style.left = pct;
-      ui.lastProgress = pct;
-    }
-    const seconds = Math.min(V.duration, Math.round(now));
-    if (ui.track && ui.lastTrackTime !== seconds) {
-      ui.track.setAttribute('aria-valuenow', String(seconds));
-      ui.track.setAttribute('aria-valuetext', fmtTime(now));
-      ui.lastTrackTime = seconds;
-    }
-  }
-
-  function updateUI() {
-    if (V.pptMode && pptRt) { pptRt.syncUI(); return; }
-    if (!ui.fill) return;
-    syncProgressUI();
-    const time = fmtTime(now) + ' / ' + fmtTime(V.duration);
-    if (!ui.time.dataset.copied && ui.time.textContent !== time) ui.time.textContent = time;
-    const idx = V.scenes.indexOf(current);
-    const chapter = current ? `${String(idx + 1).padStart(2, '0')} · ${current.title}` : '';
-    if (ui.chapLabel && ui.chapLabel.textContent !== chapter) ui.chapLabel.textContent = chapter;
-    syncPlayBtnUI();
-    if (ui.chapItems && ui.lastChapter !== idx) {
-      ui.chapItems.forEach((it, i) => toggle(it, 'on', i === idx));
-      ui.lastChapter = idx;
-    }
-    V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
-  }
-
-  function fit() {
-    const vp = document.getElementById('viewport');
-    const bar = document.getElementById('controls');
-    const W = V.stageWidth || 1920, H = V.stageHeight || 1080;
-    const ctrlH = (bar && bar.offsetHeight) || 46;
-    document.body.style.setProperty('--ctrl-layout-h', ctrlH + 'px');
-    const vpW = (vp && vp.clientWidth) || innerWidth;
-    const vpH = (vp && vp.clientHeight) || innerHeight;
-    const k = Math.min(vpW / W, vpH / H);
-    const letterbox = Math.max(0, (vpH - H * k) / 2);
-    const overlap = Math.round(Math.max(0, (ctrlH + 6 - letterbox) / Math.max(0.1, k)));
-    stage.style.transform = `translate(-50%,-50%) scale(${k})`;
-    stage.style.setProperty('--ctrl-overlap', overlap + 'px');
-    if (vp) vp.style.setProperty('--k', k);
-    if (bar?.dataset.menu === 'sound') positionSoundMenu(bar);
-  }
-
-  function waitVideoReady(vid, minimum, timeoutMs, signal) {
-    return new Promise(resolve => {
-      if (vid.error) { resolve(false); return; }
-      const isReady = () => vid.readyState >= minimum && !vid.seeking;
-      if (isReady()) { resolve(true); return; }
-      const events = ['loadedmetadata', 'loadeddata', 'canplay', 'seeked'];
-      const done = ok => {
-        clearTimeout(timer);
-        events.forEach(event => vid.removeEventListener(event, onReady));
-        vid.removeEventListener('error', onError, true);
-        signal.removeEventListener('abort', onAbort);
-        resolve(ok);
-      };
-      const onReady = () => { if (isReady()) done(true); };
-      const onAbort = () => done(false);
-      const onError = event => {
-        if (event.target === vid) done(false);
-        else queueMicrotask(() => { if (vid.networkState === vid.NETWORK_NO_SOURCE) done(false); });
-      };
-      const timer = setTimeout(() => done(false), timeoutMs);
-      events.forEach(event => vid.addEventListener(event, onReady));
-      vid.addEventListener('error', onError, true);
-      signal.addEventListener('abort', onAbort, { once: true });
-      if (signal.aborted) done(false);
-    });
-  }
-
-  function videoFrameError(vid, phase) {
-    const src = vid.currentSrc || vid.src;
-    const detail = vid.error ? (vid.error.message || `media error ${vid.error.code}`) : 'Media did not become ready for seeking';
-    return new Error(`Cannot prepare embedded video "${src}" (${phase}, currentTime=${vid.currentTime.toFixed(3)}): ${detail}`);
-  }
-
-  function resolveLoadedVideoTime(vid, targetSec) {
-    const duration = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
-    if (!duration) return targetSec;
-    const target = vid._vclip.loop ? targetSec % duration : Math.min(targetSec, duration - 0.01);
-    return Math.max(0, target);
-  }
-
-  function assertAssetRequestActive(signal) {
-    if (signal.aborted) throw new DOMException('Frame superseded', 'AbortError');
-  }
-
-  async function seekVideoElementAsync(vid, targetSec, signal, startup = false) {
-    const strict = RECORD || startup;
-    const metadataReady = await waitVideoReady(vid, 1, strict ? 15000 : 2000, signal);
-    assertAssetRequestActive(signal);
-    if (!metadataReady) {
-      if (strict) throw videoFrameError(vid, 'metadata');
-      return;
-    }
-    // 元数据可能晚于场景更新到达，按真实片长重新计算末帧或循环位置。
-    targetSec = resolveLoadedVideoTime(vid, targetSec);
-    vid._vclip.targetTime = targetSec;
-    if (Math.abs((vid.currentTime || 0) - targetSec) > 0.000001 || vid.seeking) {
-      try { vid.currentTime = targetSec; } catch (err) {
-        if (strict) throw err;
-        return;
-      }
-    }
-    const frameReady = await waitVideoReady(vid, 2, strict ? 15000 : 1500, signal);
-    assertAssetRequestActive(signal);
-    const atTarget = frameReady && Math.abs(vid.currentTime - targetSec) <= 0.000001;
-    if (strict && !atTarget) throw videoFrameError(vid, `frame at ${targetSec.toFixed(3)}s`);
-  }
-
-  function unescapeCssImageUrl(value) {
-    return value.replace(/\\([0-9a-f]{1,6}\s?|.)/gi, (_match, escaped) => {
-      return /^[0-9a-f]/i.test(escaped) ? String.fromCodePoint(parseInt(escaped, 16) || 0xfffd) : escaped;
-    });
-  }
-
-  function collectCssImageUrls(style, sources, startup) {
-    const images = [style.backgroundImage, style.maskImage, style.borderImageSource, style.listStyleImage, style.content];
-    for (const image of images) {
-      // The browser selects one candidate in an image-set. The unused alternatives are not startup requirements.
-      if (!image || (startup && /image-set\(/i.test(image))) continue;
-      for (const match of image.matchAll(/url\("((?:\\.|[^"\\])*)"\)/g)) {
-        const src = unescapeCssImageUrl(match[1]);
-        if (!startup || (src && !src.startsWith('#') && !src.startsWith(location.href.split('#')[0] + '#'))) sources.add(src);
-      }
-    }
-  }
-
-  function imageLoadError(src, cause) {
-    return new Error(`Cannot decode startup image "${src}"`, { cause });
-  }
-
-  function decodeImageUrl(src, required) {
-    if (!cssImageDecodes.has(src)) {
-      const image = new Image();
-      image.src = src;
-      cssImageDecodes.set(src, image.decode().then(() => null, cause => imageLoadError(src, cause)));
-    }
-    const result = cssImageDecodes.get(src);
-    return required ? result.then(error => { if (error) throw error; }) : result;
-  }
-
-  function cssMayUseImages(text) {
-    // 无类型的 attr(name) 只生成文本；保留带类型或回退值的声明继续检查。
-    const imageText = text.replace(/attr\(\s*[-\w]+\s*\)/gi, '');
-    return /(?:url|image-set|attr)\s*\(/i.test(imageText) || text.includes('\\') || text.includes('/*');
-  }
-
-  function stylesheetMayUseImages(sheet) {
-    try {
-      return Array.from(sheet.cssRules).some(rule => rule.type !== 5 && cssMayUseImages(rule.cssText));
-    } catch { return true; }
-  }
-
-  function stageMayUseCssImages() {
-    const roots = stage.shadowRoot ? [document, stage.shadowRoot] : [document];
-    for (let el = stage; el; el = el.parentElement) {
-      if (cssMayUseImages(el.style.cssText)) return true;
-    }
-    while (roots.length) {
-      const root = roots.pop();
-      const sheets = [...root.styleSheets, ...(root.adoptedStyleSheets || [])];
-      if (sheets.some(stylesheetMayUseImages)) return true;
-      const elements = root === document ? stage.querySelectorAll('*') : root.querySelectorAll('*');
-      for (const el of elements) {
-        if (cssMayUseImages(el.style.cssText)) return true;
-        if (el.shadowRoot) roots.push(el.shadowRoot);
-      }
-    }
-    return false;
-  }
-
-  function collectElementCssImages(el, style, sources, startup) {
-    if (style.visibility === 'visible' && style.display !== 'contents') collectCssImageUrls(style, sources, startup);
-    for (const pseudo of ['::before', '::after']) {
-      const computed = getComputedStyle(el, pseudo);
-      if (computed.content === 'none' || computed.content === 'normal' || computed.display === 'none' ||
-          computed.visibility !== 'visible' || (startup && computed.opacity === '0')) continue;
-      collectCssImageUrls(computed, sources, startup);
-    }
-  }
-
-  function waitCssImages(startup = false) {
-    // 没有 CSS 图片来源时，避免逐帧读取每个元素及其伪元素的计算样式。
-    // 每次寻道重新检查声明，仍可发现动态内联样式、CSSOM 和影子根更新。
-    if (!stageMayUseCssImages()) return Promise.resolve();
-    const sources = new Set();
-    const pending = [stage];
-    while (pending.length) {
-      const el = pending.pop();
-      const style = getComputedStyle(el);
-      if (style.display === 'none' || (startup && skipStartupSubtree(el, style))) continue;
-      pending.push(...el.children);
-      if (el.shadowRoot) pending.push(...el.shadowRoot.children);
-      collectElementCssImages(el, style, sources, startup);
-    }
-    return Promise.all(Array.from(sources, src => decodeImageUrl(src, startup)));
-  }
-
-  function collectImageDecodes(root, tasks) {
-    for (const img of root.querySelectorAll('img, image')) {
-      if (!(img._decoded && img.complete) && typeof img.decode === 'function') {
-        tasks.push(img.decode().then(() => { img._decoded = true; }).catch(() => {}));
-      }
-    }
-    if (root.shadowRoot) collectImageDecodes(root.shadowRoot, tasks);
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) collectImageDecodes(el.shadowRoot, tasks);
-    }
-  }
-
-  function skipStartupSubtree(el, style) {
-    return el.hasAttribute('data-video-optional') || style.opacity === '0' || style.contentVisibility === 'hidden';
-  }
-
-  function visibleStartupMedia(el) {
-    if (getComputedStyle(el).visibility !== 'visible') return false;
-    for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
-      const style = getComputedStyle(node);
-      if (style.display === 'none' || skipStartupSubtree(node, style)) return false;
-      if (node === stage) return true;
-    }
-    return false;
-  }
-
-  function startupImage(img) {
-    if (img.localName === 'image') {
-      const src = img.href?.baseVal;
-      if (src) return decodeImageUrl(new URL(src, img.baseURI).href, true);
-      return;
-    }
-    if (!(img.currentSrc || img.getAttribute('src') || img.srcset || img.parentElement?.querySelector('source[srcset]'))) return;
-    if (img.loading === 'lazy') img.loading = 'eager';
-    return img.decode().catch(cause => { throw imageLoadError(img.currentSrc || img.src || img.srcset, cause); });
-  }
-
-  async function startupVideo(vid, signal) {
-    if (!(vid.currentSrc || vid.getAttribute('src') || vid.srcObject || vid.querySelector('source[src]'))) {
-      if (vid.poster) await decodeImageUrl(vid.poster, true);
-      return;
-    }
-    vid.preload = 'auto';
-    if (vid._vclip) return seekVideoElementAsync(vid, vid._vclip.targetTime, signal, true);
-    const ready = await waitVideoReady(vid, 2, 30000, signal);
-    assertAssetRequestActive(signal);
-    if (!ready) throw videoFrameError(vid, 'startup frame');
-  }
-
-  function collectStartupMedia(root, tasks, signal) {
-    for (const el of root.querySelectorAll('img, image, video')) {
-      if (visibleStartupMedia(el)) tasks.push(el.localName === 'video' ? startupVideo(el, signal) : startupImage(el));
-    }
-    if (root.shadowRoot) collectStartupMedia(root.shadowRoot, tasks, signal);
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) collectStartupMedia(el.shadowRoot, tasks, signal);
-    }
-  }
-
-  async function waitStageAssets(signal, startup) {
-    if (!stage) return;
-    const tasks = [waitCssImages(startup)];
-    if (startup) {
-      collectStartupMedia(stage, tasks, signal);
-      return Promise.all([...tasks, document.fonts?.ready]);
-    }
-    collectImageDecodes(stage, tasks);
-    for (const clip of V._videoClips) {
-      if (clip.isConnected && clip._vclip) tasks.push(seekVideoElementAsync(clip, clip._vclip.targetTime, signal));
-    }
-    if (tasks.length) await Promise.all(tasks);
-  }
-
-  async function waitFrameAssets(frame, startup = false) {
-    const signal = V._frameRuntime.signal(frame);
-    const assets = new AbortController();
-    let timer, cancel;
-    const stopped = new Promise((_, reject) => {
-      cancel = () => {
-        reject(new DOMException('Frame superseded', 'AbortError'));
-        assets.abort();
-      };
-      signal.addEventListener('abort', cancel, { once: true });
-      timer = setTimeout(() => {
-        reject(new Error('Stage asset preparation timed out after 30000ms'));
-        assets.abort();
-      }, 30000);
-      if (signal.aborted) cancel();
-    });
-    try { await Promise.race([waitStageAssets(assets.signal, startup), stopped]); }
-    finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', cancel);
-      assets.abort();
-    }
-  }
-
-  function consumeHmrTime() {
-    try {
-      const raw = sessionStorage.getItem('__video_hmr_t');
-      if (raw == null) return null;
-      sessionStorage.removeItem('__video_hmr_t');
-      const v = parseFloat(raw);
-      return Number.isFinite(v) ? v : 0;
-    } catch {
-      return null;
-    }
-  }
+    if (S.audioRt) S.audioRt.seekTracks(S.now);
+  }
+
+  function requireTime(t) {
+    if (!Number.isFinite(t)) throw new TypeError('Expected a finite time in seconds');
+    return t;
+  }
+
+  function beginScrub(t) {
+    requireTime(t);
+    if (S.scrubbing || V.pptMode || RECORD || S.localeLoading) throw new DOMException('Cannot begin scrub', 'InvalidStateError');
+    S.scrubbing = true; S.lastScrubSeek = performance.now();
+    S.audioRt.pausePlayback();
+    document.body.classList.add('scrubbing');
+    seek(t); changed('playback', 'timeline');
+    return ++S.scrubId;
+  }
+
+  function previewScrub(t, gesture = S.scrubId) {
+    requireTime(t);
+    if (!S.scrubbing || gesture !== S.scrubId) return;
+    const ts = performance.now();
+    if (ts - S.lastScrubSeek > 120) { S.lastScrubSeek = ts; seek(t); }
+    else render(t);
+  }
+
+  function endScrub(t = S.now, gesture = S.scrubId) {
+    requireTime(t);
+    if (!S.scrubbing || gesture !== S.scrubId) return;
+    S.scrubbing = false;
+    document.body.classList.remove('scrubbing');
+    seek(t, true);
+    syncAssetAvailability();
+    if (S.playing && !S.waitingAssets) S.audioRt.startPlayback();
+    changed('playback', 'timeline');
+  }
+
+  Object.assign(fn, {
+    render, syncPlaybackFrame, seek, play, pause, replay, setRate, setSubs,
+    requireTime, beginScrub, previewScrub, endScrub, retryPlaybackAssets,
+    isInteractiveHold, enterSandbox, exitSandbox, tryEgg,
+  });
 
   function resolveInitialTime(uiCfg) {
-    const hmrT = consumeHmrTime();
-    if (hmrT != null) return { t: hmrT, resumed: false };
+    try {
+      const raw = sessionStorage.getItem('__video_hmr_t');
+      if (raw != null) { sessionStorage.removeItem('__video_hmr_t'); const v = parseFloat(raw); return { t: Number.isFinite(v) ? v : 0, resumed: false }; }
+    } catch {}
     if (params.has('t')) return { t: parseFloat(params.get('t')) || 0, resumed: false };
     if (params.has('scene')) {
       const sIdx = clamp(+params.get('scene') || 0, 0, Math.max(0, V.scenes.length - 1));
       return { t: V.scenes[sIdx] ? V.scenes[sIdx].start + 0.01 : 0, resumed: false };
     }
-    const savedT = V._prefsRuntime ? V._prefsRuntime.resolveSavedResumeTime(params, uiCfg, V.duration) : 0;
+    const savedT = rt.prefsRuntime ? rt.prefsRuntime.resolveSavedResumeTime(params, uiCfg, V.duration) : 0;
     return { t: savedT, resumed: savedT > 0 };
   }
 
   function applySavedPrefs(saved) {
     if (!saved) return;
     if (typeof saved.subs === 'boolean' && !params.has('nosubs')) {
-      showSubs = saved.subs;
-      document.body.classList.toggle('nosubs', !showSubs);
+      S.showSubs = saved.subs;
+      document.body.classList.toggle('nosubs', !S.showSubs);
     }
-    V._subtitlesRuntime.setAppearance({ size: saved.subSize, align: saved.subAlign });
+    rt.subtitlesRuntime.setAppearance({ size: saved.subSize, align: saved.subAlign });
     if (typeof saved.rate === 'number' && Number.isFinite(saved.rate)) {
-      playbackRate = clamp(saved.rate, 0.25, 4);
-      V._playbackRate = playbackRate;
-    }
-  }
-
-  function captureCuePos(cues, lt, scDur) {
-    const last = cues[cues.length - 1];
-    if (lt > last.end) {
-      return { mode: 'tail', li: cues.length - 1, frac: clamp((lt - last.end) / Math.max(0.05, scDur - last.end), 0, 1) };
-    }
-    const li = Math.max(0, cues.findIndex(c => lt <= c.end));
-    const c = cues[li];
-    if (lt < c.start) {
-      const prevEnd = li > 0 ? cues[li - 1].end : 0;
-      return { mode: 'gap', li, frac: clamp((lt - prevEnd) / Math.max(0.05, c.start - prevEnd), 0, 1) };
-    }
-    return { mode: 'cue', li, frac: clamp((lt - c.start) / Math.max(0.05, c.end - c.start), 0, 1) };
-  }
-
-  function captureLogicalPos() {
-    const si = Math.max(0, V.scenes.indexOf(current));
-    const sc = V.scenes[si];
-    if (!sc) return { si: 0, mode: 'scene', li: 0, frac: 0 };
-    const lt = clamp(now - sc.start, 0, sc.duration);
-    if (!sc.cues || !sc.cues.length) {
-      return { si, mode: 'scene', li: 0, frac: clamp(lt / Math.max(0.1, sc.duration), 0, 1) };
-    }
-    return Object.assign({ si }, captureCuePos(sc.cues, lt, sc.duration));
-  }
-
-  function resolveMappedCueLt(cues, scDur, pos) {
-    const li = clamp(pos.li, 0, cues.length - 1);
-    const c = cues[li];
-    if (pos.mode === 'tail') {
-      const last = cues[cues.length - 1];
-      return last.end + pos.frac * Math.max(0, scDur - last.end);
-    }
-    if (pos.mode === 'gap') {
-      const prevEnd = li > 0 ? cues[li - 1].end : 0;
-      return prevEnd + pos.frac * Math.max(0, c.start - prevEnd);
-    }
-    return c.start + pos.frac * Math.max(0, c.end - c.start);
-  }
-
-  function resolveMappedPos(pos) {
-    if (!V.scenes.length) return 0;
-    const sc = V.scenes[clamp(pos.si, 0, V.scenes.length - 1)];
-    if (!sc) return 0;
-    if (pos.mode === 'scene' || !sc.cues || !sc.cues.length) {
-      return sc.start + pos.frac * sc.duration;
-    }
-    return sc.start + resolveMappedCueLt(sc.cues, sc.duration, pos);
-  }
-
-  async function ensureLocaleAssetsLoaded(target, fallbackLang) {
-    if (shouldProbeLocalePack(target)) await loadOptionalScript(`locales/${target}.js`);
-    if (V.activateCachedVoice && V.activateCachedVoice(target)) return true;
-    const cfg0 = V.getCfg();
-    const baseTimings = cfg0.timingsScript || 'assets/voice/timings.js';
-    const isSec = V.isSecondaryLocale ? V.isSecondaryLocale(target) : false;
-    const targetTimings = isSec ? baseTimings.replace(/\.js$/i, `.${target}.js`) : baseTimings;
-    const ok = await loadOptionalScript(targetTimings);
-    if (ok && V.captureVoice) { V.captureVoice(V.voice); return true; }
-    return finalizeLocaleFallback(target, fallbackLang);
-  }
-
-  function syncStaticBarLabels(bar, cfg) {
-    const home = bar.querySelector('.ctrl-home');
-    if (home) {
-      const ht = cfg.homeLabel || uiText('home');
-      home.title = ht;
-      home.setAttribute('aria-label', ht);
-    }
-    const chapTrig = bar.querySelector('.chap-trigger');
-    if (chapTrig) chapTrig.title = uiText('chapTrigger');
-    const chapHd = bar.querySelector('.chap-menu-hd');
-    if (chapHd) chapHd.textContent = uiText('chapHeader');
-    if (ui.mute) ui.mute.setAttribute('aria-label', uiText('soundLabel'));
-    if (ui.toPpt) {
-      const pt = uiText('switchToPpt');
-      ui.toPpt.title = pt;
-      ui.toPpt.setAttribute('aria-label', pt);
-    }
-  }
-
-  function refreshLocalizedChrome(cfg, uiCfg) {
-    if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
-    if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
-    const hintEl = document.getElementById('start-hint');
-    if (hintEl) hintEl.textContent = cfg.startHint || uiText('startHint');
-    if (RECORD) return;
-    const bar = document.getElementById('controls');
-    if (!bar) return;
-    if (V.pptMode && pptRt) {
-      pptRt.refreshChrome(cfg, uiCfg);
-      syncSubsBtnUI();
-      syncFullUI();
-      return;
-    }
-    syncStaticBarLabels(bar, cfg);
-    mountTrackMarks(bar.querySelector('.track'), uiCfg);
-    buildChapters(bar);
-    buildSoundMenu(bar);
-    buildSubsMenu();
-    syncRateBtnUI();
-    syncSubsBtnUI();
-    syncFullUI();
-  }
-
-  function resolveTargetLangCode(nextLang) {
-    const trimmed = String(nextLang || '').trim();
-    if (trimmed) return trimmed;
-    return (V.getBaseLang && V.getBaseLang()) || '';
-  }
-
-  function applyPostLocaleReload(pos, target) {
-    if (V.syncDocLangAttrs) V.syncDocLangAttrs();
-    if (current && current.root) current.root.remove();
-    current = null;
-    V.layout();
-    if (V.pptMode && pptRt) pptRt.rebuildPages();
-    const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
-    if (cfg.title) document.title = cfg.title;
-    mountHudTicks(uiCfg);
-    if (audioRt) audioRt.reloadTracks(cfg);
-    refreshLocalizedChrome(cfg, uiCfg);
-    lastSeekTarget = -1;
-    seek(resolveMappedPos(pos), true);
-    V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
-    const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
-    if (hit) flashOsd(hit.label);
-  }
-
-  async function applyLang(nextLang) {
-    const target = resolveTargetLangCode(nextLang);
-    const prevLang = V.getActiveLang();
-    if (target === prevLang) return prevLang;
-    // 等待资源时保留用户的播放意图，暂停时间轴与旧媒体。
-    localeLoading = true;
-    try {
-      if (audioRt) audioRt.pausePlayback();
-      for (const clip of V._videoClips) if (clip.pause) clip.pause();
-      if (V.captureVoice && V.voice) V.captureVoice(V.voice);
-      V.__langOverridden = true;
-      V.__activeLang = target;
-      const ok = await ensureLocaleAssetsLoaded(target, prevLang);
-      if (!ok && V.getActiveLang() === prevLang) return prevLang;
-      const pos = captureLogicalPos();
-      V.resetCheckpoints();
-      applyPostLocaleReload(pos, V.getActiveLang());
-      return V.getActiveLang();
-    } finally {
-      localeLoading = false;
-      lastTs = performance.now();
-      if (playing && audioRt) audioRt.startPlayback();
-    }
-  }
-
-  function setLang(nextLang) {
-    const pending = localeSwitch.then(() => applyLang(nextLang));
-    localeSwitch = pending.catch(() => {});
-    return pending;
-  }
-
-  function exposeBridge(cfg) {
-    window.__video = {
-      get duration() { return V.duration; },
-      width: V.stageWidth,
-      height: V.stageHeight,
-      fps: cfg.fps || 30,
-      seek: t => (RECORD ? render(t, 0) : seek(t)),
-      seekVisual: t => render(t, 0),
-      seekAsync: V.seekToAsync,
-      setRate,
-      setSubs,
-      setLang,
-      getLang: () => V.getActiveLang(),
-      pptMode: Boolean(V.pptMode),
-      get page() { return pptRt ? pptRt.getPageNo() : 0; },
-      get totalPages() { return pptRt ? pptRt.getTotalPages() : 0; },
-      nextPage: () => (pptRt ? pptRt.stepBy(1) + 1 : 0),
-      prevPage: () => (pptRt ? pptRt.stepBy(-1) + 1 : 0),
-      goToPage: (p, opts) => (pptRt ? pptRt.goToPage((Number(p) || 1) - 1, opts) + 1 : 0),
-      sfx: (k, o) => (V.sfx ? V.sfx(k, o) : false),
-      setVolume: v => audioRt.setVolume(v),
-      getVolume: () => audioRt.getState(now).volume,
-      setBgm: on => audioRt.setBgm(on),
-      setVoice: on => audioRt.setVoice(on),
-      setMuted: on => audioRt.setMuted(on),
-      clearSavedState: V.clearSavedState,
-      flashOsd,
-      play,
-      pause,
-      replay,
-      tryEgg,
-      enterSandbox,
-      exitSandbox,
-      search: q => (V.search ? V.search(q) : []),
-      openSearch: q => (V.openSearch ? V.openSearch(q) : undefined),
-      getDeepLink: t => (V.getDeepLink ? V.getDeepLink(t) : ''),
-      resume: V.resume,
-      getSyncState: () => {
-        const a = audioRt.getState(now);
-        return {
-          now,
-          clock: V._clock || now,
-          alive: V._clock || now,
-          idle: idleSec,
-          pointer: Object.assign({}, ptr),
-          ended,
-          sandbox: sandboxState.active,
-          playing,
-          playbackRate,
-          subsEnabled: showSubs,
-          sceneIndex: V._currentSceneIdx || 0,
-          pptMode: Boolean(V.pptMode),
-          ...(pptRt ? pptRt.getState() : {}),
-          lang: V.getActiveLang(),
-          audioBlocked: Boolean(a.audioBlocked),
-          volume: a.volume,
-          muted: a.muted,
-          hasBgm: a.hasBgm,
-          bgmEnabled: a.bgmOn,
-          voiceEnabled: a.voiceOn,
-          audioTime: a.audioTime,
-          drift: a.drift,
-          seeking: a.seeking,
-          targetSeekTime: a.targetSeekTime,
-          readyState: a.readyState,
-          audioPaused: a.audioPaused,
-        };
-      },
-      get scenes() { return V.scenes.map(s => ({ title: s.title, start: s.start, duration: s.duration, cues: s.cues })); },
-    };
-  }
-
-  function playerState() {
-    return Object.freeze({ now, playing: playing && !scrubbing && !localeLoading,
-      ended, sceneIndex: V.scenes.indexOf(current), mode: V.environment.mode,
-      sandbox: sandboxState.active, rate: playbackRate, buffering, error: bufferingError || null,
-      page: pptRt ? pptRt.getPageNo() : 0, totalPages: pptRt ? pptRt.getTotalPages() : 0 });
-  }
-
-  function goToScene(index, options = {}) {
-    const sceneIndex = typeof index === 'string' ? V.scenes.findIndex(sc => sc.id === index) : index;
-    const scene = V.scenes[sceneIndex];
-    if (!Number.isInteger(sceneIndex) || !scene) throw new RangeError(`Unknown scene: ${index}`);
-    const offset = options.offset === undefined ? 0.05 : Number(options.offset);
-    if (!Number.isFinite(offset)) throw new TypeError('Scene offset must be finite');
-    const target = scene.start + clamp(offset, 0, Math.max(0, scene.duration - 0.001));
-    if (options.sandbox && !V.pptMode && !RECORD) tryEgg(target, options.hint || scene.title);
-    else if (RECORD) render(target, 0);
-    else seek(target, true);
-    return playerState();
-  }
-
-  function exposePlayer() {
-    V.player = Object.freeze({
-      play: () => { if (!V.pptMode) play(); return playerState(); },
-      pause: () => { pause(); return playerState(); },
-      replay: () => { if (pptRt) pptRt.goToPage(0); else replay(); return playerState(); },
-      getState: playerState,
-      seek: t => { if (RECORD) render(t, 0); else seek(t, true); return playerState(); },
-      goToScene, tryAt: tryEgg, exitSandbox,
-      getPptPages: () => pptRt?.getPages() || [],
-      goToPage(page, options) {
-        if (!pptRt) throw new Error('PPT mode is not active');
-        if (!Number.isInteger(page) || page < 1 || page > pptRt.getTotalPages()) throw new RangeError('Unknown PPT page');
-        pptRt.goToPage(page - 1, options);
-        return playerState();
-      },
-      nextPage: () => pptRt && pptRt.stepBy(1),
-      prevPage: () => pptRt && pptRt.stepBy(-1),
-    });
-  }
-
-  function syncInitialLocaleState() {
-    if (V.captureVoice && V.voice) V.captureVoice(V.voice);
-    if (V.syncDocLangAttrs) V.syncDocLangAttrs();
-  }
-
-  function initInitialAudioAndSubs(cfg, uiCfg, savedPrefs) {
-    if (V.pptMode) {
-      showSubs = params.has('subs');
-      document.body.classList.toggle('nosubs', !showSubs);
-      return;
-    }
-    applySavedPrefs(savedPrefs);
-    document.body.classList.toggle('nosubs', !showSubs);
-    audioRt.setRate(playbackRate);
-    audioRt.initTracks(cfg, uiCfg, savedPrefs);
-  }
-
-  function startInitialRender(uiCfg) {
-    if (V.pptMode && pptRt) {
-      pptRt.rebuildPages();
-      pptRt.goToPage(pptRt.resolveInitialPageIndex(), { instant: true, force: true });
-      return;
-    }
-    const initPos = resolveInitialTime(uiCfg);
-    if (initPos.t > 0) {
-      seek(initPos.t);
-      if (initPos.resumed) flashOsd(uiText('osdResumed', { time: fmtTime(initPos.t) }), 1200);
-    } else {
-      render(0, 0);
+      S.playbackRate = clamp(saved.rate, 0.25, 4);
+      rt.playbackRate = S.playbackRate;
     }
   }
 
   function beginPlaybackLoop(cfg) {
     requestAnimationFrame(frame);
     if (!V.pptMode && params.has('autoplay')) play();
-    exposeBridge(cfg);
+    fn.exposeBridge(cfg);
+    S.playerReady = true;
+    changed('playback');
+    resolveReady(V.player);
   }
 
   async function revealPreparedPlayer(cfg) {
@@ -7094,172 +7780,107 @@
     const audioTimeout = setTimeout(() => audioWait.abort(new Error('Startup audio preparation timed out')), 30000);
     try {
       await Promise.all([
-        V._frameRuntime.prepareStartup(),
-        V._frameRuntime.prepare(initialFrame).then(() => waitFrameAssets(initialFrame, true)),
-        audioRt.waitForStartup(audioWait.signal),
+        rt.frameRuntime.prepareStartup(),
+        rt.frameRuntime.prepare(initialFrame).then(() => assetsApi.waitFrameAssets(initialFrame, true)),
+        S.audioRt.waitForStartup(audioWait.signal),
       ]);
-    } finally {
-      clearTimeout(audioTimeout);
-      audioWait.abort();
-    }
-    await V._loading.waitForPaint();
+    } finally { clearTimeout(audioTimeout); audioWait.abort(); }
+    await rt.loading.waitForPaint();
     syncAssetAvailability();
-    V._loading.finish();
+    rt.loading.finish();
     beginPlaybackLoop(cfg);
   }
 
-  V.start = function () {
-    syncInitialLocaleState();
-    V.mountStage();
-    const cfg = V.getCfg();
-    const uiCfg = getUiCfg(cfg);
-    if (cfg.title) document.title = cfg.title;
-    stage = document.getElementById('stage');
-    V._subtitlesRuntime.bindSubElements(document.getElementById('subs'));
-    V.layout();
-    mountHudTicks(uiCfg);
-    V._layersRuntime.mountLayers(stage, document.getElementById('subs'));
-
-    const savedPrefs = V._prefsRuntime ? V._prefsRuntime.readSaved(uiCfg) : null;
-    audioRt = V._createAudioRuntime({
-      params,
-      isRecord: RECORD,
-      isPlaying: () => playing && !scrubbing && !localeLoading && !waitingAssets,
-      getNow: () => now,
-      getCurrentScene: () => current,
-      markSeekApplied: target => { lastSeekTarget = target; lastSeekAt = performance.now(); },
-      onSoundUI: syncSoundMenuUI,
-      onAudioBlocked: () => flashOsd(uiText('osdBlocked'), 1800),
-      onEnded: finishPlayback,
-      onVisibilitySync: t => render(t, 0),
-      onBgmUnavailable: syncSoundMenuUI,
+  function wireRuntimeInterfaces(cfg, uiCfg, savedPrefs) {
+    S.audioRt = rt.factories.createAudioRuntime({
+      params, isRecord: RECORD,
+      isPlaying: () => S.playing && !S.scrubbing && !S.localeLoading && !S.waitingAssets,
+      getNow: () => S.now, getCurrentScene: () => S.current,
+      markSeekApplied: target => { S.lastSeekTarget = target; S.lastSeekAt = performance.now(); },
+      onSoundUI: fn.syncSoundMenuUI, onAudioBlocked: () => fn.flashOsd(uiText('osdBlocked'), 1800),
+      onEnded: () => { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); },
+      onVisibilitySync: t => render(t, 0), onBgmUnavailable: fn.syncSoundMenuUI,
     });
-    initInitialAudioAndSubs(cfg, uiCfg, savedPrefs);
+    if (V.pptMode) { S.showSubs = params.has('subs'); document.body.classList.toggle('nosubs', !S.showSubs); }
+    else { applySavedPrefs(savedPrefs); document.body.classList.toggle('nosubs', !S.showSubs); S.audioRt.setRate(S.playbackRate); S.audioRt.initTracks(cfg, uiCfg, savedPrefs); }
 
     V.seekTo = t => render(t, 0);
     V.seekToAsync = async t => {
       if (!Number.isFinite(t)) throw new TypeError('seek time must be finite');
       render(t, 0);
-      const snapshot = V.getFrameState();
-      const release = V._frameRuntime.hold(snapshot);
+      const snapshot = V.getFrameState(), release = rt.frameRuntime.hold(snapshot);
       try {
-        await Promise.all([waitFrameAssets(snapshot), V._frameRuntime.prepare(snapshot)]);
+        await Promise.all([assetsApi.waitFrameAssets(snapshot), rt.frameRuntime.prepare(snapshot)]);
         if (snapshot !== V.getFrameState()) throw new DOMException('Frame superseded', 'AbortError');
         return snapshot;
       } finally { release(); }
     };
-    V.setSubs = setSubs;
-    V.setLang = setLang;
-    V.setVolume = v => audioRt.setVolume(v);
-    V.getVolume = () => audioRt.getState(now).volume;
-    V.setBgm = on => audioRt.setBgm(on);
-    V.setVoice = on => audioRt.setVoice(on);
-    V.setMuted = on => audioRt.setMuted(on);
-    V.enterSandbox = enterSandbox;
-    V.exitSandbox = exitSandbox;
-    V.tryEgg = tryEgg;
-    V.replay = replay;
-    V._playerCtl = {
-      play, pause, replay, seek, setRate, setSubs, setLang,
-      setVolume: V.setVolume, getVolume: V.getVolume,
-      setBgm: V.setBgm, setVoice: V.setVoice, setMuted: V.setMuted,
-      enterSandbox, exitSandbox, tryEgg,
-      fmtTime, updateUI, flashUi, flashOsd,
-      setOpenMenu: m => setOpenMenu(document.getElementById('controls'), m),
-      getRate: () => playbackRate,
-      toggleLoopScene: () => (loopScene = !loopScene),
-      isDev: DEV,
-      isRecord: RECORD,
+    V.invalidate = () => { if (!RECORD && V.scenes.length) render(S.now, S.idleSec, false); };
+    V.setSubs = setSubs; V.setLang = fn.setLang;
+    V.setVolume = v => S.audioRt.setVolume(v); V.getVolume = () => S.audioRt.getState(S.now).volume;
+    V.setBgm = on => S.audioRt.setBgm(on); V.setVoice = on => S.audioRt.setVoice(on); V.setMuted = on => S.audioRt.setMuted(on);
+    V.enterSandbox = enterSandbox; V.exitSandbox = exitSandbox; V.tryEgg = tryEgg; V.replay = replay;
+    rt.playerCtl = {
+      play, pause, replay, seek, invalidate: V.invalidate, setRate, setSubs, setLang: fn.setLang,
+      setVolume: V.setVolume, getVolume: V.getVolume, setBgm: V.setBgm, setVoice: V.setVoice, setMuted: V.setMuted,
+      enterSandbox, exitSandbox, tryEgg, fmtTime, updateUI: fn.updateUI, flashUi: fn.flashUi, flashOsd: fn.flashOsd,
+      setOpenMenu: m => fn.setOpenMenu(ui.bar, m), getRate: () => S.playbackRate,
+      toggleLoopScene: () => (S.loopScene = !S.loopScene), isDev: DEV, externalControls: S.externalControls, isRecord: RECORD,
     };
-    exposePlayer();
+  }
 
-    if (RECORD) document.body.classList.add('record');
-    else if (V.pptMode && pptRt) buildPptUI(cfg, uiCfg);
-    else buildUI(uiCfg);
-    if (V._loading) {
-      V._loading.lock(document.getElementById('viewport'));
-      V._loading.lock(document.getElementById('controls'));
+  function mountStartChrome(cfg, uiCfg) {
+    if (RECORD) { document.body.classList.add('record'); return; }
+    if (S.externalControls) {
+      if (S.pptRt) S.pptRt.init(null);
+      else if (fn.stageInput('shortcuts')) fn.bindKeyboard(null);
+    } else if (S.pptRt) fn.buildPptUI(cfg, uiCfg);
+    else fn.buildUI(uiCfg);
+    fn.bindInteractiveStage(uiCfg);
+  }
+
+  function startInitialRender(uiCfg) {
+    if (V.pptMode && S.pptRt) {
+      S.pptRt.rebuildPages(); fn.refreshCatalog();
+      S.pptRt.goToPage(S.pptRt.resolveInitialPageIndex(), { instant: true, force: true });
+      return;
     }
-    V.emit('onStart', V._playerCtl);
+    const initPos = resolveInitialTime(uiCfg);
+    if (initPos.t > 0) {
+      seek(initPos.t);
+      if (initPos.resumed) fn.flashOsd(uiText('osdResumed', { time: fmtTime(initPos.t) }), 1200);
+    } else render(0, 0);
+  }
 
-    fit();
-    addEventListener('resize', fit);
-    lastFrameTs = performance.now();
-    ambientOffset = 0;
-    idleSec = 0;
+  V.start = function () {
+    if (V.captureVoice && V.voice) V.captureVoice(V.voice);
+    if (V.syncDocLangAttrs) V.syncDocLangAttrs();
+    V.mountStage();
+    const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
+    if (cfg.title) document.title = cfg.title;
+    S.stage = document.getElementById('stage');
+    rt.subtitlesRuntime.bindSubElements(document.getElementById('subs'));
+    V.layout();
+    fn.mountHudTicks(uiCfg);
+    rt.layersRuntime.mountLayers(S.stage, document.getElementById('subs'));
+    wireRuntimeInterfaces(cfg, uiCfg, rt.prefsRuntime ? rt.prefsRuntime.readSaved(uiCfg) : null);
+    fn.exposePlayer();
+    mountStartChrome(cfg, uiCfg);
+    if (rt.loading) { rt.loading.lock(document.getElementById('viewport')); rt.loading.lock(ui.bar); }
+    V.emit('onStart', rt.playerCtl);
+
+    fn.fit(); addEventListener('resize', fn.fit);
+    S.lastFrameTs = performance.now(); S.ambientOffset = 0; S.idleSec = 0;
     startInitialRender(uiCfg);
-    if (V._loading) return revealPreparedPlayer(cfg);
+    if (rt.loading) return revealPreparedPlayer(cfg);
     beginPlaybackLoop(cfg);
   };
 
-  function loadOptionalScript(src) {
-    return new Promise(resolve => {
-      const s = document.createElement('script');
-      s.src = src;
-      s.onload = () => resolve(true);
-      s.onerror = () => { s.remove(); resolve(false); };
-      document.head.appendChild(s);
-    });
-  }
-
-  function clearStaleVoiceIfNeeded() {
-    if (V.voice && V.isVoiceLocaleMatch && !V.isVoiceLocaleMatch(V.voice)) {
-      V.voice = null;
-    }
-  }
-
-  function hasLocaleResources(lang) {
-    if (!lang || (V.isSecondaryLocale && !V.isSecondaryLocale(lang))) return true;
-    if (V.locales && V.locales[lang]) return true;
-    if (V.voices && V.voices[lang]) return true;
-    return Boolean(V.voice && V.voice.lang === lang);
-  }
-
-  function finalizeLocaleFallback(lang, fallbackLang) {
-    if (hasLocaleResources(lang)) {
-      clearStaleVoiceIfNeeded();
-      return true;
-    }
-    const fb = fallbackLang !== undefined ? fallbackLang : ((V.getBaseLang && V.getBaseLang()) || '');
-    V.__langOverridden = true;
-    V.__activeLang = fb;
-    if (V.activateCachedVoice) V.activateCachedVoice(fb);
-    return false;
-  }
-
-  function shouldProbeLocalePack(lang) {
-    if (!lang || V.locales[lang]) return false;
-    if (V.isSecondaryLocale && V.isSecondaryLocale(lang)) return true;
-    const base = V.getBaseLang ? V.getBaseLang() : '';
-    return Boolean(!base || lang.toLowerCase() !== base.toLowerCase());
-  }
-
-  async function loadBootLocaleTimings(cfg, lang) {
-    if (!lang || (V.isSecondaryLocale && !V.isSecondaryLocale(lang))) return;
-    const baseTimings = cfg.timingsScript || 'assets/voice/timings.js';
-    const langTimings = baseTimings.replace(/\.js$/i, `.${lang}.js`);
-    if (langTimings === baseTimings) return;
-    const ok = await loadOptionalScript(langTimings);
-    if (ok && V.captureVoice) V.captureVoice(V.voice);
-    else finalizeLocaleFallback(lang);
-  }
-
-  async function ensureDynamicBootAssets() {
-    if (V.captureVoice && V.voice) V.captureVoice(V.voice);
-    const cfg = V.getCfg();
-    if (V.scenes.length === 0 && Array.isArray(cfg.sceneScripts)) {
-      for (const rel of cfg.sceneScripts) await loadOptionalScript(rel);
-    }
-    const lang = V.getActiveLang();
-    if (shouldProbeLocalePack(lang)) await loadOptionalScript(`locales/${lang}.js`);
-    await loadBootLocaleTimings(cfg, lang);
-  }
-
   V.boot = async function () {
     try {
-      await ensureDynamicBootAssets();
-      if (V._loading && !V.scenes.length) throw new Error('No scenes to play');
-      if (V._loading?.waitForPaint) await V._loading.waitForPaint();
+      await fn.ensureDynamicBootAssets();
+      if (rt.loading && !V.scenes.length) throw new Error('No scenes to play');
+      if (rt.loading?.waitForPaint) await rt.loading.waitForPaint();
       V.mountStage();
       const glEl = document.getElementById('gl');
       if (V.gl && glEl) {
@@ -7267,14 +7888,12 @@
         try {
           await V.gl.init(glEl, V.getCfg());
           if (V.gl.ready === undefined) V.gl.ready = true;
-        } catch {
-          V.gl.ready = false;
-          glEl.classList.add('is-off');
-        }
+        } catch { V.gl.ready = false; glEl.classList.add('is-off'); }
       }
       await V.start();
     } catch (error) {
-      V._loading?.fail();
+      rt.loading?.fail();
+      rejectReady(error);
       throw error;
     }
   };
@@ -7297,17 +7916,23 @@
   function buildSearchIndex() {
     if (cachedIndex) return cachedIndex;
     const entries = [];
+    const chaps = V.getChapters ? V.getChapters() : [];
+    chaps.forEach((ch, ci) => {
+      const title = ch.title || uiText('sceneFallbackTitle', { n: ci + 1 });
+      entries.push({ sceneIndex: ci, sceneTitle: title, text: title, norm: title.toLowerCase(), time: ch.start, isTitle: true });
+    });
     (V.scenes || []).forEach((sc, si) => {
-      const title = sc.title || uiText('sceneFallbackTitle', { n: si + 1 });
-      entries.push({ sceneIndex: si, sceneTitle: title, text: title, norm: title.toLowerCase(), time: sc.start, isTitle: true });
+      const fallbackTitle = sc.title || uiText('sceneFallbackTitle', { n: si + 1 });
       for (const c of (sc.cues || [])) {
         if (!c || !c.text) continue;
+        const absT = sc.start + (c.start || 0);
+        const activeCh = V.chapterAt ? V.chapterAt(absT) : null;
         entries.push({
-          sceneIndex: si,
-          sceneTitle: title,
+          sceneIndex: activeCh ? activeCh.index : si,
+          sceneTitle: (activeCh && activeCh.title) || fallbackTitle,
           text: c.text,
           norm: c.text.toLowerCase(),
-          time: sc.start + (c.start || 0),
+          time: absT,
           isTitle: false,
         });
       }
@@ -7349,7 +7974,7 @@
       : h('span', { class: 'chap-it-title' },
           h('span', null, hit.sceneTitle),
           h('span', { class: 'chap-hit-sub' }, buildHighlightedSnippet(hit.text, query)));
-    const ppt = V.pptMode && V._pptRuntime;
+    const ppt = V.pptMode && V._rt.pptRuntime;
     const rowMeta = ppt ? uiText('pptChapPage', { p: ppt.findPageNoForTime(hit.time) }) : ctl.fmtTime(hit.time);
     const row = h('button', { type: 'button', class: 'chap-item' + (idx === activeIdx ? ' on' : '') },
       h('em', null, code),
@@ -7360,20 +7985,20 @@
   }
 
   function syncDeepLinkLangParam(u) {
-    if (!V.__langOverridden) return;
+    if (!V._rt.langOverridden) return;
     const lang = V.getActiveLang ? V.getActiveLang() : '';
     if (lang && (!V.isSecondaryLocale || V.isSecondaryLocale(lang))) u.searchParams.set('lang', lang);
     else u.searchParams.delete('lang');
   }
 
   function getDeepLink(targetSec) {
-    const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._now || 0)));
+    const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._rt.now || 0)));
     try {
       const u = new URL(location.href);
       u.searchParams.delete('autoplay');
       u.searchParams.delete('_hmr');
       syncDeepLinkLangParam(u);
-      const ppt = V.pptMode && V._pptRuntime;
+      const ppt = V.pptMode && V._rt.pptRuntime;
       if (ppt && targetSec === undefined) {
         u.searchParams.set('ppt', '1');
         u.searchParams.set('page', String(ppt.getPageNo()));
@@ -7421,8 +8046,8 @@
     timeEl.onclick = async e => {
       e.stopPropagation();
       if (V.sfx) V.sfx('click', 0.45);
-      const ppt = V.pptMode && V._pptRuntime;
-      const sec = Math.max(0, Math.floor(V._now || 0));
+      const ppt = V.pptMode && V._rt.pptRuntime;
+      const sec = Math.max(0, Math.floor(V._rt.now || 0));
       await copyToClipboard(getDeepLink(ppt ? undefined : sec));
       timeEl.dataset.copied = '1';
       timeEl.textContent = ppt
@@ -7439,7 +8064,7 @@
   function syncAddressBarOnSeek(t) {
     const cfg = V.getCfg();
     const uiCfg = (cfg && cfg.ui) || {};
-    if (!uiCfg.syncUrl || window !== window.top) return;
+    if (!uiCfg.syncUrl || window !== window.top || V._rt.playerCtl?.externalControls) return;
     if (!/^https?:$/i.test(location.protocol)) return;
     const nowTs = performance.now();
     if (nowTs - lastUrlSyncTs < 350) return;
@@ -7477,7 +8102,7 @@
       refresh('');
       ctl.setOpenMenu('');
       input.blur();
-      ctl.seek(hit.time + 0.02);
+      V.player.chapters.openResult(hit.time);
     };
 
     function refresh(raw) {
@@ -7538,9 +8163,9 @@
   V.search = searchTranscript;
   V.getDeepLink = getDeepLink;
   V.openSearch = function (initialQuery) {
-    if (!V._playerCtl || V._playerCtl.isRecord || !searchInputEl) return;
+    if (!V._rt.playerCtl || V._rt.playerCtl.isRecord || !searchInputEl) return;
     document.body.classList.add('ui-active');
-    V._playerCtl.setOpenMenu('chap');
+    V._rt.playerCtl.setOpenMenu('chap');
     void searchInputEl.offsetWidth;
     if (initialQuery !== undefined) {
       searchInputEl.value = String(initialQuery);
@@ -7554,7 +8179,7 @@
     id: 'builtin-search-deeplink',
     onStart(ctl) {
       cachedIndex = null;
-      if (ctl.isRecord) return;
+      if (ctl.isRecord || ctl.externalControls) return;
       mountChapterSearch(ctl);
       bindTimeDeepLinkCopy(ctl);
     },
@@ -7571,8 +8196,131 @@
       if (timeElRef) timeElRef.title = uiText(V.pptMode ? 'copyPageTip' : 'copyTimeTip');
     },
     onSeek(t) {
-      if (!V._isRecord) syncAddressBarOnSeek(t);
+      if (!V._rt.isRecord) syncAddressBarOnSeek(t);
     },
+  });
+})(globalThis.V = globalThis.V || {});
+
+/* 课程端的宿主协议。只通过已经校验来源的父窗口建立专用 MessagePort。 */
+(function (V) {
+  if (typeof window === 'undefined' || !window.parent || window.parent === window) return;
+  const protocol = 'html-video-player-v1';
+  let current = null, parentOrigin = null;
+
+  function allowed(origin) {
+    if (origin === 'null') return false;
+    return origin === location.origin || (Array.isArray(V.config.hostOrigins) && V.config.hostOrigins.includes(origin));
+  }
+
+  function errorData(error) {
+    return { name: error?.name || 'Error', message: String(error?.message || error) };
+  }
+
+  function serve(player, port) {
+    const commands = Object.create(null), stops = [], dirty = new Set();
+    const snapshots = {}, methods = {};
+    let closed = false, timer = 0, gesture = null;
+
+    function flush() {
+      clearTimeout(timer);
+      timer = 0;
+      if (closed || !dirty.size) return;
+      const changes = {};
+      for (const name of dirty) changes[name] = player[name].getSnapshot();
+      dirty.clear();
+      port.postMessage({ type: 'state', changes });
+    }
+
+    function queue(name) {
+      dirty.add(name);
+      // 远端进度显示以约 30Hz 为上限；命令结果和低频状态（含换语言）立即提交同批快照。
+      if (name !== 'timeline') queueMicrotask(flush);
+      else if (!timer) timer = setTimeout(flush, 1000 / 30);
+    }
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      stops.forEach(stop => stop());
+      if (gesture !== null) player.timeline.endScrub(undefined, gesture);
+      document.body.removeAttribute('data-video-host-fullscreen');
+      port.close();
+    }
+
+    function execute(group, method, args) {
+      const operation = commands[group]?.get(method);
+      if (!operation) throw new RangeError('Unknown player command');
+      if (group !== 'timeline') return operation(...args);
+      if (method === 'beginScrub') { gesture = operation(args[0]); return gesture; }
+      if (method === 'previewScrub') return operation(args[0], gesture);
+      if (method === 'endScrub') { operation(args[0], gesture); gesture = null; return; }
+      return operation(...args);
+    }
+
+    async function receive({ data }) {
+      if (data?.type === 'disconnect') return close();
+      if (data?.type === 'host-display') {
+        document.body.toggleAttribute('data-video-host-fullscreen', data.active === true);
+        return;
+      }
+      if (data?.type !== 'call' || !Array.isArray(data.args)) return;
+      const { id, group, method, args } = data;
+      try {
+        const value = await execute(group, method, args);
+        if (closed) return;
+        flush();
+        port.postMessage({ type: 'result', id, value });
+      } catch (error) {
+        if (closed) return;
+        // 失败和取消也可能改变任务状态；调用方收到结果时应已能读到最终快照。
+        flush();
+        port.postMessage({ type: 'result', id, error: errorData(error) });
+      }
+    }
+
+    for (const [name, group] of Object.entries(player)) {
+      if (typeof group?.getSnapshot !== 'function') continue;
+      commands[name] = new Map(Object.entries(group).filter(([key]) => key !== 'getSnapshot' && key !== 'subscribe'));
+      methods[name] = [...commands[name].keys()];
+      snapshots[name] = group.getSnapshot();
+      stops.push(group.subscribe(() => queue(name)));
+    }
+    port.onmessage = receive;
+    port.onmessageerror = close;
+    port.addEventListener('close', close);
+    port.postMessage({ type: 'ready', methods, snapshots });
+    return { close, port };
+  }
+
+  async function accept(event) {
+    const port = event.ports[0];
+    if (event.source !== window.parent || event.data?.protocol !== protocol || !port) return;
+    try {
+      // 等课程脚本及首帧就绪后再读取允许的宿主列表，页面刚开始加载也能握手。
+      const player = await V.whenPlayerReady();
+      if (!allowed(event.origin)) throw new DOMException('Host origin is not allowed', 'SecurityError');
+      if (current) {
+        current.port.postMessage({ type: 'closed' });
+        current.close();
+      }
+      parentOrigin = event.origin;
+      current = serve(player, port);
+    } catch (error) {
+      port.postMessage({ type: 'error', error: errorData(error) });
+      port.close();
+    }
+  }
+
+  window.addEventListener('message', accept);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted && parentOrigin) window.parent.postMessage({ protocol, type: 'available' }, parentOrigin);
+  });
+  window.addEventListener('pagehide', () => {
+    if (!current) return;
+    current.port.postMessage({ type: 'closed' });
+    current.close();
+    current = null;
   });
 })(globalThis.V = globalThis.V || {});
 

@@ -1,7 +1,7 @@
 """通用混音管线：支持 BGM 侧链闪避、48kHz 程序化动作微音效、受控 <video> 切片原声混入与 AAC 封装。"""
-import json, math, os, re, subprocess, sys, tempfile, uuid
+import json, math, os, re, subprocess, sys, uuid
 import imageio_ffmpeg, numpy as np, soundfile as sf
-from scipy.signal import fftconvolve, resample_poly
+from scipy.signal import resample_poly
 
 SR = 48000
 rng = np.random.default_rng(7)
@@ -301,6 +301,18 @@ def chip_impact():
     return out
 
 
+def _parse_resolved_bgm_plan(plan):
+    mode = plan.get('mode') or 'none'
+    def_vol = 0.0 if mode == 'none' else (0.18 if mode == 'file' else 0.16)
+    return {
+        'mode': mode,
+        'src': plan.get('src') if mode == 'file' else None,
+        'volume': float(plan.get('volume', def_vol)),
+        'duck': float(plan.get('duck', 0.55)),
+        'loop': bool(plan.get('loop', True)),
+    }
+
+
 def parse_bgm_cfg(raw_bgm):
     if raw_bgm in (False, None, 'none'):
         return {'mode': 'none', 'volume': 0.0, 'duck': 0.55, 'loop': True}
@@ -308,6 +320,8 @@ def parse_bgm_cfg(raw_bgm):
         mode = raw_bgm if raw_bgm in ('ambient', 'chiptune') else 'file'
         return {'mode': mode, 'src': raw_bgm, 'volume': 0.16 if mode != 'file' else 0.18, 'duck': 0.55, 'loop': True}
     if isinstance(raw_bgm, dict):
+        if 'mode' in raw_bgm:
+            return _parse_resolved_bgm_plan(raw_bgm)
         if raw_bgm.get('bake') is False:
             return {'mode': 'none', 'volume': 0.0, 'duck': 0.0, 'loop': True}
         if raw_bgm.get('src'):
@@ -429,6 +443,21 @@ def _resolve_scene_bgm_gain(sc) -> float:
     return 1.0
 
 
+def _box_smooth_same(x: np.ndarray, win: int) -> np.ndarray:
+    n = len(x)
+    if n == 0 or win <= 1:
+        return np.asarray(x, dtype=np.float32).copy()
+    # 与 scipy.signal.fftconvolve(x, np.ones(win) / win, mode='same') 的居中切片严格对齐：
+    # full 卷积起切偏移 start = (win - 1) // 2，对应左补 win // 2、右补 (win - 1) // 2 个零。
+    left = win // 2
+    right = (win - 1) // 2
+    xp = np.pad(np.asarray(x, dtype=np.float64), (left, right), mode='constant')
+    cs = np.empty(len(xp) + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(xp, dtype=np.float64, out=cs[1:])
+    return ((cs[win:] - cs[:-win]) / float(win)).astype(np.float32)
+
+
 def build_scene_bgm_env(secs, n: int) -> np.ndarray:
     if n <= 0 or not secs:
         return np.ones(max(0, n), dtype=np.float32)
@@ -446,7 +475,7 @@ def build_scene_bgm_env(secs, n: int) -> np.ndarray:
         return env
     pad = win // 2
     env_pad = np.pad(env, (pad, pad), mode='edge')
-    smoothed = fftconvolve(env_pad, np.ones(win, dtype=np.float32) / win, mode='same')[pad:pad + n]
+    smoothed = _box_smooth_same(env_pad, win)[pad:pad + n]
     return np.clip(smoothed, 0.0, 2.0)
 
 
@@ -461,7 +490,7 @@ def build_bgm_track(bgm_cfg, video_dir, dur, n, secs, active, has_voice, target_
     else:
         mus = music_ambient(dur, secs)
 
-    duck = 1.0 - bgm_cfg['duck'] * np.clip(fftconvolve(active, np.ones(int(0.25 * SR)) / int(0.25 * SR), mode='same'), 0, 1) if (has_voice and bgm_cfg['duck'] > 0) else np.ones(n)
+    duck = 1.0 - bgm_cfg['duck'] * np.clip(_box_smooth_same(active, int(0.25 * SR)), 0, 1) if (has_voice and bgm_cfg['duck'] > 0) else np.ones(n)
     fade = np.ones(n)
     fi, fo = min(n // 3, int(1.5 * SR)), min(n // 2, int(3.0 * SR))
     if fi > 0:
@@ -615,23 +644,19 @@ def _match_sample_len(y: np.ndarray, target_len: int, is_stereo: bool) -> np.nda
 def _run_ffmpeg_float_filter(samples: np.ndarray, af_chain: str) -> np.ndarray:
     if not af_chain or len(samples) == 0:
         return samples
-    tmp_dir = tempfile.gettempdir()
-    token = f'hv-flt-{os.getpid()}-{uuid.uuid4().hex}'
-    tmp_in = os.path.join(tmp_dir, f'{token}.in.wav')
-    tmp_out = os.path.join(tmp_dir, f'{token}.out.wav')
     is_stereo = samples.ndim == 2
-    try:
-        sf.write(tmp_in, samples.astype(np.float32), SR, subtype='FLOAT')
-        subprocess.run(
-            [FFMPEG, '-y', '-loglevel', 'error', '-i', tmp_in, '-af', af_chain, '-c:a', 'pcm_f32le', tmp_out],
-            check=True,
-        )
-        y, _ = sf.read(tmp_out, dtype='float32')
-        return _match_sample_len(y, len(samples), is_stereo)
-    finally:
-        for p in (tmp_in, tmp_out):
-            if os.path.exists(p):
-                os.remove(p)
+    ch = 2 if is_stereo else 1
+    pcm_in = np.ascontiguousarray(samples, dtype='<f4').tobytes()
+    proc = subprocess.run(
+        [FFMPEG, '-y', '-loglevel', 'error', '-f', 'f32le', '-ar', str(SR), '-ac', str(ch), '-i', 'pipe:0', '-af', af_chain, '-f', 'f32le', '-ar', str(SR), '-ac', str(ch), 'pipe:1'],
+        input=pcm_in,
+        capture_output=True,
+        check=True,
+    )
+    y = np.frombuffer(proc.stdout, dtype='<f4').copy()
+    if is_stereo:
+        y = y[:(len(y) // 2) * 2].reshape(-1, 2)
+    return _match_sample_len(y, len(samples), is_stereo)
 
 
 def _measure_ebu_lufs(samples: np.ndarray) -> float | None:
@@ -639,21 +664,18 @@ def _measure_ebu_lufs(samples: np.ndarray) -> float | None:
         return None
     # Measure mono voice as duplicated stereo so EBU R128 includes the +3.01 dB channel sum.
     stereo = np.stack([samples, samples], axis=1) if samples.ndim == 1 else samples
-    tmp_wav = os.path.join(tempfile.gettempdir(), f'hv-lufs-{os.getpid()}-{uuid.uuid4().hex}.wav')
-    try:
-        sf.write(tmp_wav, stereo.astype(np.float32), SR, subtype='FLOAT')
-        proc = subprocess.run(
-            [FFMPEG, '-hide_banner', '-i', tmp_wav, '-af', 'ebur128=peak=true', '-f', 'null', os.devnull],
-            capture_output=True, text=True,
-        )
-        matches = re.findall(r'^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS', proc.stderr or '', re.M)
-        if not matches:
-            return None
-        val = float(matches[-1])
-        return val if val > -65.0 else None
-    finally:
-        if os.path.exists(tmp_wav):
-            os.remove(tmp_wav)
+    pcm_in = np.ascontiguousarray(stereo, dtype='<f4').tobytes()
+    proc = subprocess.run(
+        [FFMPEG, '-hide_banner', '-f', 'f32le', '-ar', str(SR), '-ac', '2', '-i', 'pipe:0', '-af', 'ebur128=peak=true', '-f', 'null', os.devnull],
+        input=pcm_in,
+        capture_output=True,
+    )
+    stderr_text = (proc.stderr or b'').decode('utf-8', errors='replace')
+    matches = re.findall(r'^\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS', stderr_text, re.M)
+    if not matches:
+        return None
+    val = float(matches[-1])
+    return val if val > -65.0 else None
 
 
 def _normalize_to_lufs(samples: np.ndarray, target_lufs: float, max_gain: float = 4.0, min_gain: float = 0.25) -> np.ndarray:
@@ -775,7 +797,10 @@ def main():
         data['scenes'], vdir, n, fallback_stem_path=(out or None), baked_scenes=data.get('bakedScenes')
     )
     voice = _master_voice_track(voice, has_voice, stem_mask, master_cfg, target_lufs)
-    m = build_bgm_track(parse_bgm_cfg(data.get('bgm')), video_dir, dur, n, secs, active, has_voice, target_lufs=target_lufs)
+    # 优先消费 JS 侧导出并对齐单一真相源的 bgmResolved，向下兼容旧版 cues.json 中的 raw bgm。
+    resolved_bgm = data.get('bgmResolved')
+    bgm_cfg = parse_bgm_cfg(resolved_bgm) if resolved_bgm is not None else parse_bgm_cfg(data.get('bgm'))
+    m = build_bgm_track(bgm_cfg, video_dir, dur, n, secs, active, has_voice, target_lufs=target_lufs)
     f = mix_sfx_bus(data, parse_sfx_cfg(data.get('sfx')), video_dir, n)
     vc = mix_video_clip_tracks(data, video_dir, n)
     fg = _compose_foreground_bus(voice, f, vc, stem_mask)

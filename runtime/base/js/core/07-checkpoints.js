@@ -135,14 +135,14 @@
 
   V.resume = function (val) {
     if (!activeCp) {
-      if (V._playerCtl) V._playerCtl.play();
+      if (V._rt.playerCtl) V._rt.playerCtl.play();
       return;
     }
     if (activeCp.id) V.checkpointState[activeCp.id] = val;
     const item = activeCp;
     closeCheckpointOverlay();
     if (typeof item.onResume === 'function') item.onResume(val, V);
-    if (V._playerCtl) V._playerCtl.play();
+    if (V._rt.playerCtl) V._rt.playerCtl.play();
   };
 
   function onSeek(targetT) {
@@ -157,5 +157,5 @@
     closeCheckpointOverlay();
   };
 
-  V._checkpointsRuntime = { checkSceneCheckpoints, syncRecordCheckpoints, closeCheckpointOverlay, onSeek };
+  V._rt.checkpointsRuntime = { checkSceneCheckpoints, syncRecordCheckpoints, closeCheckpointOverlay, onSeek };
 })(globalThis.V = globalThis.V || {});

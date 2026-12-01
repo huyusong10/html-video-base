@@ -1,6 +1,9 @@
 /* core/01b-i18n.js - 多语言界面字典、画布文案翻译 (V.t / x.t)、多语种配音缓存与语种发现 */
 (function (V) {
   const UI_ZH = {
+    playAction: '播放', pauseAction: '暂停', replayAction: '重播', playbackRate: '倍速', language: '语言',
+    previousPage: '上一页', nextPage: '下一页', shareLink: '复制链接', cancelDownload: '取消下载',
+    enterFullscreen: '进入全屏', leaveFullscreen: '退出全屏', expandPlayer: '展开播放器', collapsePlayer: '收起播放器',
     buffering: '正在准备播放…',
     loading: '正在加载…',
     loadingFailed: '加载失败',
@@ -77,6 +80,9 @@
   };
 
   const UI_ZH_TW = {
+    playAction: '播放', pauseAction: '暫停', replayAction: '重播', playbackRate: '倍速', language: '語言',
+    previousPage: '上一頁', nextPage: '下一頁', shareLink: '複製連結', cancelDownload: '取消下載',
+    enterFullscreen: '進入全螢幕', leaveFullscreen: '退出全螢幕', expandPlayer: '展開播放器', collapsePlayer: '收起播放器',
     home: '返回主介面',
     startHint: '▶ 點擊畫面開始播放',
     buffering: '正在準備播放…',
@@ -152,6 +158,9 @@
   };
 
   const UI_EN = {
+    playAction: 'Play', pauseAction: 'Pause', replayAction: 'Replay', playbackRate: 'Speed', language: 'Language',
+    previousPage: 'Previous page', nextPage: 'Next page', shareLink: 'Copy link', cancelDownload: 'Cancel download',
+    enterFullscreen: 'Enter fullscreen', leaveFullscreen: 'Exit fullscreen', expandPlayer: 'Expand player', collapsePlayer: 'Collapse player',
     home: 'Back to Home',
     startHint: '▶ Click to play',
     buffering: 'Preparing playback…',
@@ -264,6 +273,12 @@
     return interpolateVars(table[key] || UI_ZH[key] || key, vars);
   };
 
+  // 返回未插值的模板，宿主可以用自己的框架绘制控件并复用课程译文。
+  V.getUiStrings = function () {
+    const lang = V.getActiveLang() || V.getBaseLang();
+    return { ...UI_ZH, ...pickBuiltInUiTable(lang), ...V.config.uiStrings, ...V.locales[lang]?.uiStrings };
+  };
+
   function resolveSceneLocDict(lang, sceneIdx) {
     const scenes = lang && V.locales && V.locales[lang] && V.locales[lang].scenes;
     if (!scenes || sceneIdx == null || sceneIdx < 0) return null;
@@ -286,7 +301,7 @@
 
   V.t = function (key, fallback, vars, sceneIdx) {
     const lang = V.getActiveLang ? V.getActiveLang() : '';
-    const idx = sceneIdx === undefined ? V._currentSceneIdx : sceneIdx;
+    const idx = sceneIdx === undefined ? V._rt.currentSceneIdx : sceneIdx;
     const val = lookupTranslatedEntry(lang, idx, key);
     if (val !== undefined) return interpolateVars(val, vars);
     return interpolateVars(fallback !== undefined ? fallback : key, vars);
@@ -342,7 +357,7 @@
   V.localizeDom = function (root, sceneIdx) {
     if (!root || !root.querySelectorAll || !hasActiveTextLocalization(root)) return;
     root._i18nTouched = true;
-    const idx = sceneIdx === undefined ? V._currentSceneIdx : sceneIdx;
+    const idx = sceneIdx === undefined ? V._rt.currentSceneIdx : sceneIdx;
     const lang = V.getActiveLang ? V.getActiveLang() : '';
     localizeKeyedElements(root, idx);
     localizeLiteralTextNodes(root, lang, idx);
@@ -357,6 +372,10 @@
 
   V.activateCachedVoice = function (lang) {
     V.captureVoice(V.voice);
+    if (V.isSharedVoice && V.isSharedVoice()) {
+      V.voice = V.voices._base || V.voice || null;
+      return Boolean(V.voice);
+    }
     const isSec = V.isSecondaryLocale ? V.isSecondaryLocale(lang) : Boolean(lang);
     if (!isSec) {
       const baseKey = (V.getBaseLang && V.getBaseLang()) || '_base';
@@ -374,10 +393,19 @@
     return NATIVE_LANG_LABELS[String(code || '').toLowerCase()] || String(code);
   }
 
+  function resolveLocaleShortLabel(code, raw) {
+    if (raw && typeof raw === 'object' && raw.shortLabel) return String(raw.shortLabel);
+    const loc = V.locales && V.locales[code];
+    return loc && loc.shortLabel ? String(loc.shortLabel) : undefined;
+  }
+
   function normalizeLocaleEntry(raw) {
     if (!raw) return null;
-    if (typeof raw === 'string') return { code: raw, label: resolveLocaleLabel(raw) };
-    if (raw.code) return { code: String(raw.code), label: resolveLocaleLabel(raw.code, raw.label || raw.name) };
+    if (typeof raw === 'string') return { code: raw, label: resolveLocaleLabel(raw), shortLabel: resolveLocaleShortLabel(raw) };
+    if (raw.code) {
+      const code = String(raw.code);
+      return { code, label: resolveLocaleLabel(code, raw.label || raw.name), shortLabel: resolveLocaleShortLabel(code, raw) };
+    }
     return null;
   }
 
@@ -393,7 +421,10 @@
     const baseCode = (V.getBaseLang && V.getBaseLang()) || 'zh-CN';
     const cfgList = (V.config && Array.isArray(V.config.locales)) ? V.config.locales : [];
     const regKeys = Object.keys(V.locales || {});
-    if (cfgList.length || regKeys.length) push(normalizeLocaleEntry(baseCode));
+    if (cfgList.length || regKeys.length) {
+      const base = cfgList.find(item => String(item?.code || item).toLowerCase() === baseCode.toLowerCase());
+      push(normalizeLocaleEntry(base || baseCode));
+    }
     cfgList.forEach(item => push(normalizeLocaleEntry(item)));
     regKeys.forEach(code => push(normalizeLocaleEntry(code)));
     return out;

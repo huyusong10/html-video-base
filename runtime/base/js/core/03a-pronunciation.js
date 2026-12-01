@@ -45,6 +45,8 @@
   }
 
   function resolveLineSpeech(line, speak, location) {
+    // 跨语种共用单语配音时，line.spoken 直接提供目标配音文本，绕开面向同语种的 speechText 校验。
+    if (typeof line.spoken === 'string' && line.spoken.trim()) return speak(line.spoken);
     const text = String(line.text ?? '');
     const override = line.speechText;
     if (override === undefined || override === text) return speak(text);
@@ -59,9 +61,9 @@
     return spoken;
   }
 
-  V._speechKey = text => String(text || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
-  V._createSpeech = function (cfg = V.getCfg(), lang = V.getActiveLang()) {
-    const speak = compilePronunciation(cfg, lang);
-    return { speak, key: V._speechKey, line: (line, location) => resolveLineSpeech(line, speak, location) };
+  V._rt.speechKey = text => String(text || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+  V._rt.factories.createSpeech = function (cfg = V.getCfg(), lang = V.getActiveLang()) {
+    const speak = compilePronunciation(cfg, cfg.voiceLang || lang);
+    return { speak, key: V._rt.speechKey, line: (line, location) => resolveLineSpeech(line, speak, location) };
   };
 })(globalThis.V = globalThis.V || {});

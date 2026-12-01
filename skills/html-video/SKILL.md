@@ -32,13 +32,13 @@ project-root/
 | :--- | :--- |
 | `npx html-video init <id> [--title "..."] [--skill]` | 初始化标准视频目录（`--skill` 同步导出本规范至 `.agents/skills/html-video/`） |
 | `npx html-video serve [port]` | 启动带 `206 Range` 与 SSE 保位热重载的本地预览服务 |
-| `npx html-video build <id> [--bitrate 128k] [--mix-only]` | 合成 TTS（单句 SHA-256 缓存）、分离导出 `soundtrack.m4a`（解说+SFX）与 `bgm.m4a`（配乐）并写入 `bakedLayout` |
-| `npx html-video mix <id> [--bitrate 128k]` | 台词未改时免联网快速重混：直接复用缓存干声或从现有 `soundtrack.m4a` 切片，秒级重混 `bgm`/`sfx`/停顿间隔 |
+| `npx html-video build <id> [--bitrate 160k] [--mix-only]` | 合成 TTS（单句 SHA-256 缓存）、分离导出 `soundtrack.m4a`（解说+SFX）与 `bgm.m4a`（配乐）并写入 `bakedLayout` |
+| `npx html-video mix <id> [--bitrate 160k]` | 台词未改时免联网快速重混：直接复用缓存干声或从现有 `soundtrack.m4a` 切片，秒级重混 `bgm`/`sfx`/停顿间隔 |
 | `npx html-video verify [id] [--stamp-baked]` | 校验语义词锚、字幕分段与物理双音轨时长零漂移 |
 | `npx html-video audit [id] [--screenshots .runtime/audit]` | 无头浏览器巡检破损图、越界、字幕遮挡、兄弟卡片压盖、小字号与 `f(t)` 幂等性 |
 | `npx html-video render <id> [out.mp4] [--scene K] [--fps N] [--res 4k] [--scale N] [--encoder auto\|libx264\|h264_nvenc\|h264_qsv] [--no-bgm]` | 按幕增量缓存 + 静止帧复用导出 MP4（支持 4K 等比缩放、自定义帧率与硬编，`--no-bgm` 导出纯解说版） |
 | `npx html-video pptx <id> [out.pptx \| --publish] [--mode image\|editable] [--pages 1,3-5]` | 默认导出图片版。混合可编辑版将课程标记的对象写入 PPTX。加 `--publish` 后可从 PPT 工具栏下载。 |
-| `npx html-video bundle <id> --single --out dist` | 打包免依赖静态目录（`--all` 打包全部视频及项目自有文件） |
+| `npx html-video bundle <id> --single [--include-three] --out dist` | 打包免依赖精简静态目录（`--all` 打包全部视频及项目自有文件） |
 
 ## 3. 纯函数分镜与时间轴契约
 
@@ -97,6 +97,7 @@ V.scene({
 - **单帧单焦点**：同屏并列独立模块 `<= 3` 个，严禁九宫格卡片墙与大段朗读稿上屏；讲到当前项时用 `V.u.spotlight(els, idx)` 聚光，非当前项降权。
 - **远视字阶下限**：`1920×1080` 画布正文字号 `>= 22px`，最小标签/角标 `>= 18px`（仿真第三方软件界面可设 `data-allow-small-font="1"` 豁免）。
 - **防空屏与空容器干等**：镜头切换或口播起句 `0.5s` 内必须呈现有效主体结构，禁止封面或上一幕退场后等待后置词锚造成白屏，也禁止提前露出大面积空白底框干等多秒再填内容；长句采用“骨架先入场、按词锚逐项点亮”的节奏。
+- **一镜到底多章节（`sc.chapters`）与自定义渲染器（`V.registerRenderer`）**：单幕连续场景可声明 `chapters: x => [{ id, title, at: x.cue(k), pptAt }]`，进度条刻度、章节菜单、检索与 PPT 翻页会自动识别章节点而不在章节边界销毁 DOM；自定义 Canvas / WebGL 渲染器通过 `V.registerRenderer({ init, render })` 注册，交互控件在暂停态改动状态后调用 `V.invalidate()` 触发同步重绘。
 - **按改动范围验证**：执行相关视频的 `verify` 与 `audit`；组件接入或局部调整先抽查受影响分镜，使用 `sampleFrames` 与 `captureMany` 生成截图并目视核查。仅在全片内容审校或用户明确要求时，扩大到全量台词截图；接口用法见 [内容与巡检工具](references/content-and-audit.md)。
 
 ## 7. 外部画面与自定义巡检
@@ -107,3 +108,4 @@ V.scene({
 - 外部画面优先使用 [受管画面与 iframe 协议](references/external-sources.md)，由平台管理一次初始化、逐帧准备和显隐。
 - 角色、指针响应、手动交互值与字幕伴随使用 [公共组件](references/components.md)。角色编排与渲染适配器分离，SVG、Canvas 和 3D 模型均可接入；异步绘制必须参与画面等待。
 - 内容读取与采样截图使用 [内容与巡检工具](references/content-and-audit.md)。多课程组织和共享资源继续由业务工程负责。
+- 配置继承、发音词表、混音参数与渲染并发详参 [配置与混音参考](references/configuration-and-audio.md)；双时钟、插件与主题变量槽位详参 [播放器与主题参考](references/player-and-theming.md)。

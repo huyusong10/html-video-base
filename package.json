@@ -1,6 +1,6 @@
 {
   "name": "html-video-base",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "type": "module",
   "description": "Minimal, universal, extensible pure-function timeline HTML video framework & multi-TTS rendering toolchain",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "./readme": "./README.md",
     "./readme.en": "./README.en.md",
     "./runtime/engine": "./runtime/base/js/engine.js",
+    "./host": "./runtime/base/js/player-host.mjs",
     "./runtime/css": "./runtime/base/css/base.css",
     "./server": "./tools/server.mjs",
     "./audit": "./tools/audit.mjs",
@@ -48,6 +49,7 @@
     "runtime",
     "skills",
     "templates",
+    "examples/player-host",
     "tools",
     "requirements.txt",
     "README.md",
@@ -57,8 +59,12 @@
   "scripts": {
     "assemble": "node tools/assemble-engine.mjs",
     "lint:cc": "node tools/check-complexity.mjs",
-    "test": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && node tools/self-test.mjs --quick",
-    "test:full": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && node tools/self-test.mjs"
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:pipeline": "node --test --test-concurrency=2 tests/pipeline/*.test.mjs",
+    "test:browser": "node --test --test-concurrency=2 tests/browser/*.test.mjs",
+    "test:e2e": "node --test tests/e2e/*.test.mjs",
+    "test": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && npm run test:unit && npm run test:pipeline",
+    "test:full": "npm test && npm run test:browser && npm run test:e2e"
   },
   "dependencies": {
     "acorn": "^8.19.0",

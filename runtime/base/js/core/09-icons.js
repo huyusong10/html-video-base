@@ -15,6 +15,7 @@
     videoMode: ['M2 3.25h12a.75.75 0 0 1 .75.75v8a.75.75 0 0 1-.75.75H2a.75.75 0 0 1-.75-.75V4a.75.75 0 0 1 .75-.75z', 'M6.5 5.75 10.5 8l-4 2.25V5.75z'],
     chapCaret: ['M4.5 9.75 8 6.25l3.5 3.5'],
     rate: ['M2.6 11.5a6 6 0 1 1 10.8 0', 'M8 8.5 10.8 5.4', 'M6 12.5h4'],
+    lang: ['M8 2.25a5.75 5.75 0 1 0 0 11.5 5.75 5.75 0 1 0 0-11.5z', 'M2.5 8h11', 'M8 2.25c1.6 1.6 2.4 3.6 2.4 5.75S9.6 12.15 8 13.75', 'M8 2.25C6.4 3.85 5.6 5.85 5.6 8s.8 4.15 2.4 5.75'],
     subsOn: ['M2.25 3.5h11.5a.75.75 0 0 1 .75.75v7.5a.75.75 0 0 1-.75.75H2.25a.75.75 0 0 1-.75-.75v-7.5a.75.75 0 0 1 .75-.75z', 'M4.25 8.25h3', 'M9 8.25h2.75', 'M4.25 10.6h5.25'],
     subsOff: ['M2.25 3.5h11.5a.75.75 0 0 1 .75.75v7.5a.75.75 0 0 1-.75.75H2.25a.75.75 0 0 1-.75-.75v-7.5a.75.75 0 0 1 .75-.75z', 'M4.25 8.25h2', 'M2.25 2.25l11.5 11.5'],
     volumeOn: ['M2.5 6.25h2.3L8.25 3.5v9L4.8 9.75H2.5a.5.5 0 0 1-.5-.5v-2.5a.5.5 0 0 1 .5-.5z', 'M10.6 5.6a3.4 3.4 0 0 1 0 4.8', 'M12.6 3.8a6 6 0 0 1 0 8.4'],
@@ -40,6 +41,7 @@
     videoMode: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3zm3 1h2v1h2v2H8v1H6V6z"/>',
     chapCaret: '<path d="M7 5h2v2h2v2h2v2h-2V9H9V7H7v2H5v2H3V9h2V7h2V5z"/>',
     rate: '<rect x="4" y="2" width="8" height="2"/><rect x="2" y="4" width="2" height="7"/><rect x="12" y="4" width="2" height="7"/><rect x="3" y="11" width="2" height="2"/><rect x="11" y="11" width="2" height="2"/><rect x="7" y="8" width="2" height="3"/><rect x="9" y="6" width="2" height="2"/><rect x="6" y="13" width="4" height="1"/>',
+    lang: '<path d="M5 2h6v1h2v2h1v6h-1v2h-2v1H5v-1H3v-2H2V5h1V3h2V2zm0 2v3H4v2h1v3h2V9h2v3h2V9h1V7h-1V4H9v3H7V4H5z"/>',
     subsOn: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3zm1 2h3v1H4V7zm5 0h3v1H9V7zm-5 2h6v1H4V9z"/>',
     subsOff: '<path d="M1 3h14v10H1V3zm2 2v6h10V5H3z"/><rect x="2" y="2" width="2" height="2"/><rect x="4" y="4" width="2" height="2"/><rect x="6" y="6" width="2" height="2"/><rect x="8" y="8" width="2" height="2"/><rect x="10" y="10" width="2" height="2"/><rect x="12" y="12" width="2" height="2"/>',
     volumeOn: '<path d="M2 6h3V5h1V4h1V3h2v10H7v-1H6v-1H5v-1H2V6z"/><rect x="11" y="5" width="1" height="6"/><rect x="10" y="4" width="1" height="1"/><rect x="10" y="11" width="1" height="1"/><rect x="13" y="3" width="1" height="10"/><rect x="12" y="2" width="1" height="1"/><rect x="12" y="13" width="1" height="1"/>',
@@ -74,8 +76,9 @@
     return Object.assign({}, CTRL_ICONS, preset, u.icons || {}, V.customIcons || {});
   }
 
+  // 顶部进度条默认关闭，避免干扰大屏与全画幅叙事；需要时由项目显式传 ui.hud: true 开启
   function resolveHudFlag(u, cfg) {
-    return u.hud !== undefined ? Boolean(u.hud) : (!cfg || cfg.hud !== false);
+    return u.hud !== undefined ? Boolean(u.hud) : Boolean(cfg && cfg.hud);
   }
 
   function resolveChapterMarks(u, cfg) {
@@ -170,9 +173,9 @@
     const icons = getUiCfg(V.getCfg()).icons;
     return makeCtrlIcon(icons[nameOrSpec] || nameOrSpec);
   };
-  V._getUiCfg = getUiCfg;
-  V._makeCtrlIcon = makeCtrlIcon;
-  V._swapBtnIcon = swapBtnIcon;
-  V._fmtTime = fmtTime;
-  V._fmtRate = fmtRate;
+  V._rt.ui.getUiCfg = getUiCfg;
+  V._rt.ui.makeCtrlIcon = makeCtrlIcon;
+  V._rt.ui.swapBtnIcon = swapBtnIcon;
+  V._rt.ui.fmtTime = fmtTime;
+  V._rt.ui.fmtRate = fmtRate;
 })(globalThis.V = globalThis.V || {});
