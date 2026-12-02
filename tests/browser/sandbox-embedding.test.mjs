@@ -10,7 +10,7 @@ const client = fs.readFileSync(`${PKG_ROOT}/runtime/base/js/frame-client.js`);
 
 function rootHtml(mode, legacy) {
   const parameters = new URLSearchParams({ 'html-video-mode': mode, 'html-video-host-origin': 'HOST' });
-  return `<!doctype html><h1 id="private">学院</h1><iframe ${mode === 'sandbox' ? 'sandbox="allow-scripts"' : ''} src="/package/entry.html?legacy=${legacy}#${parameters}"></iframe>`;
+  return `<!doctype html><h1 id="private">host-secret</h1><iframe ${mode === 'sandbox' ? 'sandbox="allow-scripts"' : ''} src="/embed/entry.html?legacy=${legacy}#${parameters}"></iframe>`;
 }
 
 function courseHtml() {
@@ -63,9 +63,8 @@ async function fixture() {
       const mode = url.searchParams.get('mode') || 'standard';
       response.end(rootHtml(mode, url.searchParams.get('legacy') === 'true').replace('HOST', encodeURIComponent(origin)));
     } else {
-      const policy = [`default-src 'none'`, `script-src 'unsafe-inline' ${origin}/package/`, `style-src 'unsafe-inline'`, `frame-src ${origin}/package/`];
-      // Response sandbox is set by a dedicated route in production. This fixture
-      // relies on the outer iframe so one course can exercise both environments.
+      const policy = [`default-src 'none'`, `script-src 'unsafe-inline' ${origin}/embed/`, `style-src 'unsafe-inline'`, `frame-src ${origin}/embed/`];
+      // 测试夹具通过外层 iframe 属性控制沙箱环境，以便同一页面路由同时覆盖两种嵌入模式。
       if (url.pathname.endsWith('entry.html')) policy.push("frame-ancestors 'self'");
       response.setHeader('Content-Security-Policy', policy.join('; '));
       const html = url.pathname.endsWith('entry.html') ? courseHtml() : childHtml();

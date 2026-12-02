@@ -42,6 +42,41 @@ const unsubscribe = connection.subscribe((player, error) => {
 
 Attach the iframe and set its source before connecting. The optional fullscreen container must contain the iframe and should also contain your controls. The SDK derives the course origin from the iframe address. Use the `origin` option for redirects. The default handshake timeout is 60000 ms and can be changed with `timeoutMs`. Use `await connection.whenReady()` for the current session. Use the connection subscription to remount controls after reloads and slide-mode navigation. Pending calls on the previous session reject with `AbortError`. On teardown call `unsubscribe()`, `unmount()` and `connection.disconnect()`.
 
+### Explicit host embedding modes
+
+`connectPlayer(iframe, { mode })` accepts `'standard'` (default) and `'sandbox'`. Sandbox mode stays off by default and never silently falls back from a failed handshake; it is typically used for isolated intranet hosting under `<iframe sandbox="allow-scripts">` where document `origin` is `'null'`.
+
+| Mode | Browser origin | Handshake checks |
+| :--- | :--- | :--- |
+| `standard` | Page keeps its real HTTP(S) origin | Exact origin plus same-origin or `V.config.hostOrigins` check |
+| `sandbox` | Opaque origin (`'null'`) | Verifies expected parent/child window, pre-navigation host origin, and mode; still checks explicit `V.config.hostOrigins` for URL declarations; exchanges messages strictly over a dedicated `MessagePort` |
+
+Call `playerUrl()` before setting `iframe.src`. The declaration writes `html-video-mode` into the URL fragment (plus `html-video-host-origin` in sandbox mode) while keeping query parameters and existing fragment entries:
+
+```js
+import { connectPlayer, playerUrl } from 'html-video-base/host';
+
+const mode = 'sandbox';
+iframe.setAttribute('sandbox', 'allow-scripts');
+iframe.src = playerUrl(videoUrl, { mode });
+const connection = connectPlayer(iframe, { mode, container: playerContainer });
+const player = await connection.whenReady();
+```
+
+Servers can also inject `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://host.example' }` before loading runtime scripts; this takes precedence over URL fragment declarations. Always reload the iframe when switching modes rather than mutating the hash in place. Child frames created via `V.iframeSource` inherit the sandbox policy automatically.
+
+#### Sandbox capability boundary
+
+Under `sandbox="allow-scripts"` (without `allow-same-origin`), browser opaque-origin restrictions apply:
+
+| Capability | Sandbox behavior | Host or server requirement |
+| :--- | :--- | :--- |
+| Host control and `V.iframeSource` | Supported | Runs over dedicated `MessagePort` channels |
+| Preferences and resume storage | Silently skipped | `localStorage` is disabled; persist snapshots in the host if needed |
+| PPTX and offline downloads | Blocked by default | Grant `allow-downloads` on the iframe if downloads are required |
+| `fetch` / offline manifest loading | Sent with `Origin: null` | Configure server CORS headers accordingly |
+| `?t=` deep links | Internal hash params stripped | `html-video-mode` and `html-video-host-origin` are excluded from `getDeepLink()` |
+
 Remote commands return promises. Snapshots and subscriptions remain synchronous in the parent. Invoke fullscreen from a user gesture in the parent. Browser playback policies may require an additional gesture in the course document to unblock audio.
 
 ## Capability groups

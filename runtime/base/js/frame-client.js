@@ -4,7 +4,7 @@
 
 const policyScope = { location: root.location, origin: root.origin, __htmlVideoHostConfig: root.__htmlVideoHostConfig };
 
-/* Host-declared embedding policy, available before player/source initialization. */
+/* 宿主显式声明的嵌入策略，默认关闭沙箱并保持 standard，在播放器与受管子画面初始化前就绪。 */
 (function (root) {
   const V = root.V = root.V || {};
   const runtime = V._rt = V._rt || {};
@@ -26,10 +26,14 @@ const policyScope = { location: root.location, origin: root.origin, __htmlVideoH
     const preset = root.__htmlVideoHostConfig;
     const hash = root.location?.hash || '';
     const parameters = typeof URLSearchParams === 'undefined' ? null : new URLSearchParams(hash.slice(1));
-    const declared = preset !== undefined;
-    if (declared && (!preset || typeof preset !== 'object')) throw new TypeError('Invalid host configuration');
-    if (declared) return { mode: preset.mode, hostOrigin: preset.hostOrigin };
-    return { mode: parameters?.get(modeParameter), hostOrigin: parameters?.get(hostParameter) };
+    if (preset !== undefined) {
+      if (!preset || typeof preset !== 'object') throw new TypeError('Invalid host configuration');
+      return { source: 'config', mode: preset.mode, hostOrigin: preset.hostOrigin };
+    }
+    const mode = parameters?.get(modeParameter);
+    const hostOrigin = parameters?.get(hostParameter);
+    const hasParam = mode !== null || hostOrigin !== null;
+    return { source: hasParam ? 'url' : 'default', mode, hostOrigin };
   }
 
   function readPolicy() {
@@ -39,12 +43,22 @@ const policyScope = { location: root.location, origin: root.origin, __htmlVideoH
     const host = configured.hostOrigin;
     const hostOrigin = host == null ? null : exactOrigin(host, mode === MODES.SANDBOX);
     if (mode === MODES.SANDBOX && hostOrigin === null) throw new TypeError('Sandbox mode requires a declared host origin');
-    return { mode, hostOrigin };
+    return { source: configured.source, mode, hostOrigin, error: null };
   }
 
-  const policy = readPolicy();
+  // 解析异常延后到 validate() 阶段抛出，避免 URL 带脏 fragment 时直接打断 engine.js 全局初始化。
+  function loadPolicy() {
+    try {
+      return readPolicy();
+    } catch (error) {
+      return { source: 'invalid', mode: null, hostOrigin: null, error };
+    }
+  }
+
+  const policy = loadPolicy();
 
   function validate() {
+    if (policy.error) throw policy.error;
     if (policy.mode === MODES.SANDBOX && root.origin !== 'null') {
       throw new DOMException('Sandbox mode requires an opaque document origin', 'SecurityError');
     }
@@ -55,6 +69,7 @@ const policyScope = { location: root.location, origin: root.origin, __htmlVideoH
   }
 
   function childUrl(url) {
+    if (policy.error) throw policy.error;
     if (policy.mode !== MODES.SANDBOX) return url;
     validate();
     const parameters = new URLSearchParams(url.hash.slice(1));

@@ -860,7 +860,7 @@
   };
 })(globalThis.V = globalThis.V || {});
 
-/* Host-declared embedding policy, available before player/source initialization. */
+/* 宿主显式声明的嵌入策略，默认关闭沙箱并保持 standard，在播放器与受管子画面初始化前就绪。 */
 (function (root) {
   const V = root.V = root.V || {};
   const runtime = V._rt = V._rt || {};
@@ -882,10 +882,14 @@
     const preset = root.__htmlVideoHostConfig;
     const hash = root.location?.hash || '';
     const parameters = typeof URLSearchParams === 'undefined' ? null : new URLSearchParams(hash.slice(1));
-    const declared = preset !== undefined;
-    if (declared && (!preset || typeof preset !== 'object')) throw new TypeError('Invalid host configuration');
-    if (declared) return { mode: preset.mode, hostOrigin: preset.hostOrigin };
-    return { mode: parameters?.get(modeParameter), hostOrigin: parameters?.get(hostParameter) };
+    if (preset !== undefined) {
+      if (!preset || typeof preset !== 'object') throw new TypeError('Invalid host configuration');
+      return { source: 'config', mode: preset.mode, hostOrigin: preset.hostOrigin };
+    }
+    const mode = parameters?.get(modeParameter);
+    const hostOrigin = parameters?.get(hostParameter);
+    const hasParam = mode !== null || hostOrigin !== null;
+    return { source: hasParam ? 'url' : 'default', mode, hostOrigin };
   }
 
   function readPolicy() {
@@ -895,12 +899,22 @@
     const host = configured.hostOrigin;
     const hostOrigin = host == null ? null : exactOrigin(host, mode === MODES.SANDBOX);
     if (mode === MODES.SANDBOX && hostOrigin === null) throw new TypeError('Sandbox mode requires a declared host origin');
-    return { mode, hostOrigin };
+    return { source: configured.source, mode, hostOrigin, error: null };
   }
 
-  const policy = readPolicy();
+  // 解析异常延后到 validate() 阶段抛出，避免 URL 带脏 fragment 时直接打断 engine.js 全局初始化。
+  function loadPolicy() {
+    try {
+      return readPolicy();
+    } catch (error) {
+      return { source: 'invalid', mode: null, hostOrigin: null, error };
+    }
+  }
+
+  const policy = loadPolicy();
 
   function validate() {
+    if (policy.error) throw policy.error;
     if (policy.mode === MODES.SANDBOX && root.origin !== 'null') {
       throw new DOMException('Sandbox mode requires an opaque document origin', 'SecurityError');
     }
@@ -911,6 +925,7 @@
   }
 
   function childUrl(url) {
+    if (policy.error) throw policy.error;
     if (policy.mode !== MODES.SANDBOX) return url;
     validate();
     const parameters = new URLSearchParams(url.hash.slice(1));
@@ -4607,6 +4622,8 @@
     return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   }
 
+  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面）。
+  // 当存量独立子页面全部升级为支持 MessagePort 的 frame-client.js 后，可移除 legacy 及全局 window.onmessage 业务分支。
   function iframeTransport(frame, messaging, receive, disconnected) {
     let port = null, kind = 'pending';
 
@@ -8111,12 +8128,23 @@
     else u.searchParams.delete('lang');
   }
 
+  function stripEmbeddingHashParams(u) {
+    const raw = u.hash.slice(1);
+    if (!raw || (!raw.includes('html-video-mode') && !raw.includes('html-video-host-origin'))) return;
+    const hp = new URLSearchParams(raw);
+    hp.delete('html-video-mode');
+    hp.delete('html-video-host-origin');
+    const next = hp.toString();
+    u.hash = next ? `#${next}` : '';
+  }
+
   function getDeepLink(targetSec) {
     const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._rt.now || 0)));
     try {
       const u = new URL(location.href);
       u.searchParams.delete('autoplay');
       u.searchParams.delete('_hmr');
+      stripEmbeddingHashParams(u);
       syncDeepLinkLangParam(u);
       const ppt = V.pptMode && V._rt.pptRuntime;
       if (ppt && targetSec === undefined) {
@@ -8333,6 +8361,13 @@
     return origin === location.origin || (Array.isArray(V.config.hostOrigins) && V.config.hostOrigins.includes(origin));
   }
 
+  function allowedSandboxOrigin(origin) {
+    // 服务端注入的 __htmlVideoHostConfig 可信；未配置白名单的普通隔离页放行。
+    // 若通过 URL 声明沙箱模式且页面显式设置了 V.config.hostOrigins，仍校验该白名单，防止跳过 CSP 时被第三方伪造参数接管。
+    if (embedding.source === 'config' || !Array.isArray(V.config.hostOrigins)) return true;
+    return V.config.hostOrigins.includes(origin);
+  }
+
   function errorData(error) {
     return { name: error?.name || 'Error', message: String(error?.message || error) };
   }
@@ -8433,10 +8468,11 @@
     try {
       const mode = validateHandshake(event);
       attempt = ++generation;
-      // Policy is already available before ready; only course hostOrigins needs course startup.
+      // 策略在首帧就绪前已校验；等 V.whenPlayerReady() 后再结合内容侧可选的 V.config.hostOrigins 白名单复核。
       const player = await V.whenPlayerReady();
       if (attempt !== generation) { port.close(); return; }
-      if (mode === 'standard' && !allowed(event.origin)) throw new DOMException('Host origin is not allowed', 'SecurityError');
+      const originAllowed = mode === 'sandbox' ? allowedSandboxOrigin(event.origin) : allowed(event.origin);
+      if (!originAllowed) throw new DOMException('Host origin is not allowed', 'SecurityError');
       if (current) {
         current.port.postMessage({ type: 'closed' });
         current.close();

@@ -7,7 +7,9 @@
 ```text
 ├── bin/html-video.mjs              # npx 全局/本地二进制入口
 ├── runtime/base/js/core/           # 30 个微内核模块源码（改动后须重新组装）
+├── runtime/base/js/src/            # 独立运行时源码（frame-client.js 源实现，不打入静态包）
 ├── runtime/base/js/engine.js       # 组装产物，直接运行与发布使用
+├── runtime/base/js/frame-client.js # 组装产物，独立载入子 iframe（不依赖全局 V）
 ├── tools/                          # CLI、构建、校验、巡检、渲染与打包工具
 │   └── lib/                        # 环境探测、媒体配置、沙箱、浏览器、CLI 参数封装
 ├── skills/html-video/              # AI Agent 规范与按需参考手册
@@ -22,7 +24,7 @@
 
 ## 2. 运行时组装与复杂度门禁
 
-- 修改 `runtime/base/js/core/*.js` 后必须执行 `npm run assemble` 更新 `runtime/base/js/engine.js`。`frame-client.js` 同样是组装产物：独立客户端实现维护在 `frame-client-source.js`，启动策略复用 `core/01c-embedding.js`，组装时封装为局部状态，不依赖或创建页面的 `V`。
+- 修改 `runtime/base/js/core/*.js` 或 `runtime/base/js/src/*.js` 后必须执行 `npm run assemble` 更新组装产物（`engine.js` 与 `frame-client.js`）。`frame-client.js` 源码维护在 `runtime/base/js/src/frame-client.js`，启动策略复用 `core/01c-embedding.js`，组装时封装为局部作用域且不依赖或创建页面全局 `V`；静态打包会自动排除 `core/` 与 `src/` 源码目录。
 - 仓库强制检查 JS/MJS/Python 函数的圈复杂度（生产代码 `<= 14`，测试代码 `<= 20`），由基于 `acorn` AST 的 `npm run lint:cc` 校验。
 
 ## 3. 分层测试命令

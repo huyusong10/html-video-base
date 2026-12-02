@@ -187,6 +187,8 @@
     return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   }
 
+  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面）。
+  // 当存量独立子页面全部升级为支持 MessagePort 的 frame-client.js 后，可移除 legacy 及全局 window.onmessage 业务分支。
   function iframeTransport(frame, messaging, receive, disconnected) {
     let port = null, kind = 'pending';
 

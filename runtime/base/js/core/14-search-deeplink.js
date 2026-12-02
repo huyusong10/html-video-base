@@ -90,12 +90,23 @@
     else u.searchParams.delete('lang');
   }
 
+  function stripEmbeddingHashParams(u) {
+    const raw = u.hash.slice(1);
+    if (!raw || (!raw.includes('html-video-mode') && !raw.includes('html-video-host-origin'))) return;
+    const hp = new URLSearchParams(raw);
+    hp.delete('html-video-mode');
+    hp.delete('html-video-host-origin');
+    const next = hp.toString();
+    u.hash = next ? `#${next}` : '';
+  }
+
   function getDeepLink(targetSec) {
     const sec = Math.max(0, Math.floor(Number.isFinite(targetSec) ? targetSec : (V._rt.now || 0)));
     try {
       const u = new URL(location.href);
       u.searchParams.delete('autoplay');
       u.searchParams.delete('_hmr');
+      stripEmbeddingHashParams(u);
       syncDeepLinkLangParam(u);
       const ppt = V.pptMode && V._rt.pptRuntime;
       if (ppt && targetSec === undefined) {

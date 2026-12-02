@@ -19,7 +19,7 @@ function hostOrigin(scope) {
   return origin;
 }
 
-// Declare policy before navigation so managed child sources can initialize before ready.
+// 在 iframe 导航前声明嵌入模式，供受管子页面在播放器就绪前读取策略。
 export function playerUrl(src, options = {}) {
   const mode = embeddingMode(options.mode);
   const scope = options.window ?? globalThis;

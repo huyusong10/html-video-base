@@ -81,11 +81,14 @@ test('bundle transaction safety, nested path rewriting, versioned assets and run
       assert.equal(fs.existsSync(path.join(single, 'old-sidecar.txt')), false);
       assert.equal(fs.existsSync(path.join(site, 'old-sidecar.txt')), false);
 
-      // 运行时瘦身断言：排除 core/*.js、index.mjs、player-host.mjs；纯 2D 默认不含 Three.js
+      // 运行时瘦身断言：排除 core/*.js、src/*、index.mjs、player-host.mjs；纯 2D 默认不含 Three.js
       for (const baseDir of [path.join(single, 'base'), path.join(site, 'base')]) {
         assert.equal(fs.existsSync(path.join(baseDir, 'js/engine.js')), true);
+        assert.equal(fs.existsSync(path.join(baseDir, 'js/frame-client.js')), true);
         assert.equal(fs.existsSync(path.join(baseDir, 'js/offline-pack.js')), true);
         assert.equal(fs.existsSync(path.join(baseDir, 'js/core')), false);
+        assert.equal(fs.existsSync(path.join(baseDir, 'js/src')), false);
+        assert.equal(fs.existsSync(path.join(baseDir, 'js/frame-client-source.js')), false);
         assert.equal(fs.existsSync(path.join(baseDir, 'js/index.mjs')), false);
         assert.equal(fs.existsSync(path.join(baseDir, 'js/player-host.mjs')), false);
         assert.equal(fs.existsSync(path.join(baseDir, 'js/gl.js')), false);

@@ -71,8 +71,9 @@ function needsBuiltinThree(scanDirs, includeThree) {
 }
 
 function shouldSkipRuntimeRel(rel, includeThree) {
-  // core/*.js 已拼装为 engine.js，index.mjs 与 player-host.mjs 不在静态课程页面中加载。
+  // core/*.js 已拼装为 engine.js，src/* 已拼装为 frame-client.js；index.mjs 与 player-host.mjs 不在静态页面中加载。
   if (rel === 'js/core' || rel.startsWith('js/core/')) return true;
+  if (rel === 'js/src' || rel.startsWith('js/src/')) return true;
   if (rel === 'js/index.mjs' || rel === 'js/player-host.mjs') return true;
   if (!includeThree && (rel === 'js/gl.js' || rel === 'vendor/three' || rel.startsWith('vendor/three/'))) return true;
   return false;

@@ -11,8 +11,8 @@ const client = fs.readFileSync(`${PKG_ROOT}/runtime/base/js/frame-client.js`, 'u
 function context(overrides = {}) {
   return {
     URL, URLSearchParams, DOMException, AbortController, console,
-    origin: 'https://course.test',
-    location: { protocol: 'https:', origin: 'https://course.test', hash: '' },
+    origin: 'https://video.test',
+    location: { protocol: 'https:', origin: 'https://video.test', hash: '' },
     ...overrides,
   };
 }
@@ -23,11 +23,12 @@ function read(overrides) {
   return scope.V._rt.embedding;
 }
 
-test('host policies default to standard, reject invalid declarations and never infer sandbox', () => {
+test('host policies default to standard, defer parse errors to validate and never infer sandbox', () => {
   assert.equal(read().mode, 'standard');
-  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'unknown' } }), /Unknown/);
-  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'sandbox' } }), /host origin/);
-  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'sandbox', hostOrigin: '*' } }));
+  assert.equal(read().source, 'default');
+  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'unknown' } }).validate(), /Unknown/);
+  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'sandbox' } }).validate(), /host origin/);
+  assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'sandbox', hostOrigin: '*' } }).validate());
   assert.throws(() => read({ origin: 'null' }).validate(), { name: 'SecurityError' });
   assert.throws(() => read({ __htmlVideoHostConfig: { mode: 'sandbox', hostOrigin: 'https://host.test' } }).validate(), { name: 'SecurityError' });
   assert.doesNotThrow(() => read({ origin: 'null', location: { protocol: 'file:', hash: '' } }).validate());
@@ -41,7 +42,8 @@ test('trusted startup policy precedes URL declarations and propagates sandbox to
   });
   policy.validate();
   assert.equal(policy.mode, 'sandbox');
-  const child = policy.childUrl(new URL('https://course.test/child.html#scene=2'));
+  assert.equal(policy.source, 'config');
+  const child = policy.childUrl(new URL('https://video.test/child.html#scene=2'));
   const hash = new URLSearchParams(child.hash.slice(1));
   assert.equal(hash.get('html-video-mode'), 'sandbox');
   assert.equal(hash.get('html-video-host-origin'), 'null');
@@ -153,4 +155,24 @@ test('standalone frame client neither creates nor depends on the page V global',
   const independent = context({ addEventListener() {}, removeEventListener() {} });
   vm.runInNewContext(client, independent);
   assert.equal(independent.V, undefined);
+});
+
+test('malformed embedding hash does not crash engine boot and getDeepLink strips internal host hash params', () => {
+  const engineSrc = fs.readFileSync(`${PKG_ROOT}/runtime/base/js/engine.js`, 'utf8');
+  const badHash = '#html-video-mode=invalid&chapter=2&html-video-host-origin=https://host.test';
+  const scope = context({
+    location: { protocol: 'https:', origin: 'https://video.test', href: `https://video.test/index.html${badHash}`, hash: badHash, search: '' },
+    document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+    addEventListener: () => {},
+    performance: { now: () => 0 },
+  });
+  vm.runInNewContext(engineSrc, scope);
+  assert.equal(typeof scope.V.boot, 'function');
+  assert.throws(() => scope.V._rt.embedding.validate(), /Unknown/);
+  const deep = new URL(scope.V.getDeepLink(5));
+  assert.equal(deep.searchParams.get('t'), '5');
+  const hp = new URLSearchParams(deep.hash.slice(1));
+  assert.equal(hp.has('html-video-mode'), false);
+  assert.equal(hp.has('html-video-host-origin'), false);
+  assert.equal(hp.get('chapter'), '2');
 });

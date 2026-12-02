@@ -53,30 +53,42 @@ const stop = connection.subscribe((player, error) => {
 
 ### 宿主显式声明嵌入模式
 
-`connectPlayer(iframe, { mode })` 支持 `standard` 和 `sandbox`。省略时保持 `standard`，兼容原有普通同源／跨源接入及旧版普通宿主协议，不根据握手失败自动降级。
+`connectPlayer(iframe, { mode })` 支持 `standard` 和 `sandbox`。默认保持 `standard`（不开启沙箱），兼容普通同源或跨源接入，且不按握手失败自动降级；`sandbox` 一般用于内网隔离部署场景。
 
 | 模式 | 浏览器环境 | 初始化校验 |
-|---|---|---|
-| `standard` | 课程保留真实 HTTP(S) 来源 | 精确课程来源；课程继续按同源或 `V.config.hostOrigins` 校验宿主 |
-| `sandbox` | 课程处于不透明来源 | 预期父子窗口、加载前声明的宿主来源和模式；握手后只通过专用 `MessagePort` 交换业务消息 |
+| :--- | :--- | :--- |
+| `standard` | 页面保留真实 HTTP(S) 来源 | 校验精确来源；继续按同源或 `V.config.hostOrigins` 校验宿主 |
+| `sandbox` | 页面处于不透明来源（`origin === 'null'`） | 校验预期父子窗口、加载前声明的宿主来源和模式；若通过 URL 声明且页面配置了 `V.config.hostOrigins`，仍复核该白名单；握手后只经专用 `MessagePort` 通信 |
 
-使用 `playerUrl()` 在设置 iframe 地址前声明启动模式。声明必须早于课程脚本和受管子画面初始化，不能在 `whenReady()` 后再配置。该函数保留查询参数及已有 fragment 参数，写入 `html-video-mode`，沙箱模式额外写入 `html-video-host-origin`。
+使用 `playerUrl()` 在设置 iframe 地址前声明启动模式。声明须早于内容脚本和受管子画面初始化，不能在 `whenReady()` 后补设。该函数保留查询参数与已有 fragment 参数，写入 `html-video-mode`，`sandbox` 模式额外写入 `html-video-host-origin`。
 
 ```js
 import { connectPlayer, playerUrl } from 'html-video-base/host';
 
 const mode = 'sandbox';
 iframe.setAttribute('sandbox', 'allow-scripts');
-iframe.src = playerUrl(courseUrl, { mode });
+iframe.src = playerUrl(videoUrl, { mode });
 const connection = connectPlayer(iframe, { mode, container: playerContainer });
 const player = await connection.whenReady();
 ```
 
-普通模式可显式使用 `mode: 'standard'`，也可继续原有 `connectPlayer(iframe)`。沙箱模式必须使用支持该声明的新版课程运行时。对静态导出包，更新底座并重新导出；仅升级宿主 SDK 不会替换 ZIP 内的旧脚本。服务端也可在引擎之前注入 `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://learning.example' }`，其优先级高于 URL 参数。这个声明只配置通信策略，不会设置浏览器 sandbox 权限。
+普通模式可显式传 `mode: 'standard'`，也可沿用 `connectPlayer(iframe)`。启用 `sandbox` 模式时，需确保部署产物使用包含该策略声明的同版本静态底座。服务端也可在引擎脚本前注入 `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://host.example' }`，其优先级高于 URL 参数。该声明只配置通信策略，不替代 iframe `sandbox` 属性。
 
-课程运行时要求声明与真实来源匹配，宿主与课程的模式必须一致；无效模式、环境不匹配或不允许的宿主均拒绝连接。请勿通过修改已加载页面的 fragment 切换模式，应销毁旧连接并按新声明重新加载课程。沙箱子页面由 `V.iframeSource` 传递启动策略，课件作者无需逐个重复声明；直接读取 `contentWindow` 上的 DOM 或业务对象仍须迁移到消息接口。
+运行时要求声明与实际文档来源匹配，宿主与内容页模式必须一致；无效模式、来源错配或未授权宿主一律拒绝连接。切勿在页面已加载后直接改写 URL fragment 切换模式，应销毁旧连接并重新导航。沙箱子页面通过 `V.iframeSource` 自动透传策略，业务分镜无需逐个声明；直接访问 `contentWindow` 的旧写法需迁移至消息接口。
 
-每次导航和重新连接都会关闭旧端口、取消待处理调用，旧初始化结果不会覆盖新连接。沙箱模式的浏览器隔离由宿主 iframe 属性和服务端 CSP 共同负责；服务器应同时限制包资源与子框架范围，并处理嵌套页面的 `frame-ancestors` 策略。
+每次导航和重连都会关闭旧端口、取消待处理调用，旧会话不会覆盖新连接。
+
+#### 沙箱模式能力边界
+
+`sandbox="allow-scripts"`（不带 `allow-same-origin`）会受浏览器不透明源限制，接入前需与宿主及部署配置对齐：
+
+| 能力 | 沙箱模式行为 | 宿主或部署要求 |
+| :--- | :--- | :--- |
+| 北向控制与 `V.iframeSource` | 正常可用 | 通过 `MessagePort` 专用通道通信 |
+| 偏好持久化与断点续播 | 静默回退不落盘 | `localStorage` 被浏览器禁用；如需记忆偏好，由宿主订阅快照保存 |
+| PPTX / 离线包下载 | 默认被拦截 | 宿主 iframe 需按需授权 `allow-downloads` |
+| `fetch` / 离线清单拉取 | 以 `Origin: null` 发出请求 | 服务端需按内网白名单放行对应静态资源跨域或部署同构代理 |
+| `?t=` 深链分享 | 自动剥离内部启动参数 | 分享链接不会带出 `html-video-mode` 与 `html-video-host-origin` |
 
 远端能力与本地同名。远端命令返回 Promise，可以 `await`，快照和订阅在宿主本地同步读取。全屏命令在父页面的用户点击回调内调用。音频受浏览器播放策略约束，`audio.blocked` 表示需要用户激活课程的声音。
 

@@ -51,8 +51,11 @@ function parseCliOpts(args) {
 
 function shouldSkipFile(filePath) {
   const norm = filePath.replace(/\\/g, '/');
-  // 跳过由 core/*.js 自动拼接的产物，避免同一函数被重复统计。
-  return norm.endsWith('/runtime/base/js/engine.js') || norm.endsWith('/base/js/engine.js');
+  // 跳过由源码自动拼接的产物（engine.js 与 frame-client.js），避免同一函数被重复统计。
+  return norm.endsWith('/runtime/base/js/engine.js')
+    || norm.endsWith('/base/js/engine.js')
+    || norm.endsWith('/runtime/base/js/frame-client.js')
+    || norm.endsWith('/base/js/frame-client.js');
 }
 
 function collectSourceFiles(dir, out = []) {

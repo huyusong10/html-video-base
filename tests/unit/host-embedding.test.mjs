@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { connectPlayer, playerUrl } from '../../runtime/base/js/player-host.mjs';
 
-const origin = 'https://academy.test';
-const scope = { origin, location: { href: origin + '/courses' } };
+const origin = 'https://host.test';
+const scope = { origin, location: { href: origin + '/embed' } };
 
 function hostFixture() {
   const parentEvents = new Map();
@@ -20,7 +20,7 @@ function hostFixture() {
     removeEventListener() {},
   };
   const iframe = {
-    src: origin + '/lesson', ownerDocument: document, contentWindow: { postMessage: (...args) => messages.push(args) },
+    src: origin + '/video', ownerDocument: document, contentWindow: { postMessage: (...args) => messages.push(args) },
     addEventListener: (name, fn) => frameEvents.set(name, fn),
     removeEventListener: name => frameEvents.delete(name), toggleAttribute() {}, removeAttribute() {},
   };
@@ -51,7 +51,7 @@ async function withChannels(fn) {
 const ready = mode => ({ type: 'ready', mode, methods: { display: [] }, snapshots: { display: {} } });
 
 test('playerUrl declares sandbox before navigation and preserves existing startup state', () => {
-  const url = new URL(playerUrl('/lesson?controls=external#chapter=first', { mode: 'sandbox', window: scope }));
+  const url = new URL(playerUrl('/video?controls=external#chapter=first', { mode: 'sandbox', window: scope }));
   assert.equal(url.searchParams.get('controls'), 'external');
   const hash = new URLSearchParams(url.hash.slice(1));
   assert.equal(hash.get('chapter'), 'first');
@@ -60,7 +60,7 @@ test('playerUrl declares sandbox before navigation and preserves existing startu
   const standard = new URL(playerUrl(url, { window: scope }));
   assert.equal(new URLSearchParams(standard.hash.slice(1)).get('html-video-mode'), 'standard');
   assert.equal(new URLSearchParams(standard.hash.slice(1)).has('html-video-host-origin'), false);
-  assert.throws(() => playerUrl('/lesson', { mode: 'auto', window: scope }), /Unknown/);
+  assert.throws(() => playerUrl('/video', { mode: 'auto', window: scope }), /Unknown/);
   assert.throws(() => playerUrl('javascript:alert(1)', { window: scope }), /HTTP/);
 });
 
@@ -112,14 +112,16 @@ test('sandbox restored notifications bind source, origin and declared mode', asy
   connection.disconnect();
 }));
 
-function courseFixture(mode, hostOrigin = origin) {
+function courseFixture(mode, opts = {}) {
+  const { hostOrigin = origin, source = 'url', hostOrigins, validate = () => {} } = typeof opts === 'string' ? { hostOrigin: opts } : opts;
   const listeners = new Map();
   let resolve;
   const waiting = new Promise(done => { resolve = done; });
   const player = { audio: { getSnapshot: () => ({}), subscribe: () => () => {}, setVolume() {} } };
   const parent = {};
+  const config = hostOrigins === undefined ? {} : { hostOrigins };
   const context = {
-    V: { _rt: { embedding: { mode, hostOrigin, validate() {} } }, config: {}, whenPlayerReady: () => waiting },
+    V: { _rt: { embedding: { mode, hostOrigin, source, validate } }, config, whenPlayerReady: () => waiting },
     parent, location: { origin }, DOMException, Map, Set, Object, queueMicrotask, setTimeout, clearTimeout,
     document: { body: { removeAttribute() {} } },
     addEventListener: (name, fn) => listeners.set(name, fn),
@@ -165,4 +167,33 @@ test('course only activates newest pending handshake and cancels pending readine
   await flush();
   assert.equal(cancelled.closed, true);
   assert.equal(cancelled.messages.length, 0);
+});
+
+test('sandbox mode honors explicit hostOrigins for URL declarations while trusting config injection', async () => {
+  const urlBlocked = courseFixture('sandbox', { source: 'url', hostOrigins: ['https://allowed.test'] });
+  const deniedPort = new TestPort();
+  urlBlocked.send(deniedPort, 'sandbox', origin);
+  urlBlocked.resolve();
+  await flush();
+  assert.equal(deniedPort.messages[0].error.name, 'SecurityError');
+  assert.equal(deniedPort.closed, true);
+
+  const configTrusted = courseFixture('sandbox', { source: 'config', hostOrigins: ['https://allowed.test'] });
+  const allowedPort = new TestPort();
+  configTrusted.send(allowedPort, 'sandbox', origin);
+  configTrusted.resolve();
+  await flush();
+  assert.equal(allowedPort.messages[0].type, 'ready');
+});
+
+test('host handshake immediately surfaces deferred startup policy errors instead of hanging', async () => {
+  const broken = courseFixture(null, {
+    validate() { throw new TypeError('Unknown player embedding mode'); },
+  });
+  const port = new TestPort();
+  broken.send(port, 'standard', origin);
+  await flush();
+  assert.equal(port.messages[0].type, 'error');
+  assert.equal(port.messages[0].error.name, 'TypeError');
+  assert.equal(port.closed, true);
 });

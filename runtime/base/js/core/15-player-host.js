@@ -10,6 +10,13 @@
     return origin === location.origin || (Array.isArray(V.config.hostOrigins) && V.config.hostOrigins.includes(origin));
   }
 
+  function allowedSandboxOrigin(origin) {
+    // 服务端注入的 __htmlVideoHostConfig 可信；未配置白名单的普通隔离页放行。
+    // 若通过 URL 声明沙箱模式且页面显式设置了 V.config.hostOrigins，仍校验该白名单，防止跳过 CSP 时被第三方伪造参数接管。
+    if (embedding.source === 'config' || !Array.isArray(V.config.hostOrigins)) return true;
+    return V.config.hostOrigins.includes(origin);
+  }
+
   function errorData(error) {
     return { name: error?.name || 'Error', message: String(error?.message || error) };
   }
@@ -110,10 +117,11 @@
     try {
       const mode = validateHandshake(event);
       attempt = ++generation;
-      // Policy is already available before ready; only course hostOrigins needs course startup.
+      // 策略在首帧就绪前已校验；等 V.whenPlayerReady() 后再结合内容侧可选的 V.config.hostOrigins 白名单复核。
       const player = await V.whenPlayerReady();
       if (attempt !== generation) { port.close(); return; }
-      if (mode === 'standard' && !allowed(event.origin)) throw new DOMException('Host origin is not allowed', 'SecurityError');
+      const originAllowed = mode === 'sandbox' ? allowedSandboxOrigin(event.origin) : allowed(event.origin);
+      if (!originAllowed) throw new DOMException('Host origin is not allowed', 'SecurityError');
       if (current) {
         current.port.postMessage({ type: 'closed' });
         current.close();

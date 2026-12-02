@@ -16,7 +16,7 @@ function hostHtml(mode) {
       import {connectPlayer,playerUrl} from '/sdk.mjs';
       const mode=${JSON.stringify(mode)};
       const frame=document.querySelector('iframe');
-      frame.src=mode==='legacy'?'/course':playerUrl('/course',{mode});
+      frame.src=mode==='legacy'?'/video':playerUrl('/video',{mode});
       window.sessions=0;
       window.connection=connectPlayer(frame,mode==='legacy'?{}:{mode});
       connection.subscribe((player,error)=>{
@@ -54,7 +54,7 @@ async function serve(fn) {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('Content-Type', url.pathname === '/sdk.mjs' ? 'text/javascript' : 'text/html');
     if (url.pathname === '/sdk.mjs') response.end(sdk);
-    else response.end(url.pathname === '/course' ? courseHtml() : hostHtml(url.searchParams.get('mode')));
+    else response.end(url.pathname === '/video' ? courseHtml() : hostHtml(url.searchParams.get('mode')));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try { await fn(`http://127.0.0.1:${server.address().port}`); }
@@ -77,10 +77,10 @@ test('one host SDK supports legacy, explicit standard and opaque sandbox with re
       assert.equal(result.inspect.blocked, mode === 'sandbox');
       assert.equal(result.inspect.origin, mode === 'sandbox' ? 'null' : origin);
       assert.equal(result.inspect.mode, mode === 'sandbox' ? 'sandbox' : 'standard');
-      await page.frames().find(frame => frame.url().includes('/course')).evaluate(() => location.reload());
+      await page.frames().find(frame => frame.url().includes('/video')).evaluate(() => location.reload());
       await page.waitForFunction(() => window.sessions === 2 && window.remote);
       assert.equal(await page.evaluate(() => remote.timeline.getSnapshot().now), 0);
     }
     await page.close();
-  }, { args: ['--no-sandbox'] }));
+  }));
 });
