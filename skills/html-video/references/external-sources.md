@@ -94,7 +94,7 @@ const client = VFrameClient.connect({
 });
 ```
 
-父子端校验来源、窗口、连接编号和请求编号；旧请求的完成消息不会确认新帧。子端可通过 `client.ready` 和 `client.frameId` 读取初始化完成状态及最后完成的帧编号。父端销毁连接时会调用子端的 `dispose`；本地 `client.dispose()` 还会移除协议监听。子端释放函数应允许在初始化未完成时执行。
+父子端默认建立专用 `MessagePort` 通道并校验证明来源、窗口、连接编号和请求编号，同时自动透传沙箱嵌入策略；旧请求的完成消息不会确认新帧。针对未升级到 `frame-client.js` 的旧版 `window.postMessage` 子页回退仅保留在 `standard` 模式（首次命中会输出弃用告警），`sandbox` 模式已禁用，该兼容分支计划于 `3.0` 移除，业务自定义子页需及时升级。子端可通过 `client.ready` 和 `client.frameId` 读取初始化完成状态及最后完成的帧编号。父端销毁连接时会调用子端的 `dispose`；本地 `client.dispose()` 还会移除协议监听。子端释放函数应允许在初始化未完成时执行。
 
 iframe 自行导航或刷新后，应销毁旧句柄并重新登记，避免沿用上一页的初始化结果。
 

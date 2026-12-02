@@ -187,9 +187,16 @@
     return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   }
 
-  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面）。
-  // 当存量独立子页面全部升级为支持 MessagePort 的 frame-client.js 后，可移除 legacy 及全局 window.onmessage 业务分支。
-  function iframeTransport(frame, messaging, receive, disconnected) {
+  const warnedLegacySources = new Set();
+
+  function warnDeprecatedLegacy(sourceId) {
+    if (warnedLegacySources.has(sourceId)) return;
+    warnedLegacySources.add(sourceId);
+    console?.warn?.(`[html-video] iframeSource "${sourceId}" fell back to deprecated window.postMessage protocol; upgrade child frame to frame-client.js (MessagePort). Legacy fallback is scheduled for removal in v3.0.`);
+  }
+
+  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面，计划于 v3.0 移除）。
+  function iframeTransport(frame, messaging, receive, disconnected, sourceId) {
     let port = null, kind = 'pending';
 
     function close() {
@@ -223,7 +230,11 @@
         if (messaging.isSandbox || kind === 'port') return;
         const originOk = messaging.isLocalFile ? isLocalFileOrigin(event.origin) : event.origin === messaging.acceptOrigin;
         if (event.source !== frame.contentWindow || !originOk) return;
-        if (receive(event.data)) { kind = 'legacy'; close(); }
+        if (receive(event.data)) {
+          kind = 'legacy';
+          warnDeprecatedLegacy(sourceId);
+          close();
+        }
       },
       close,
     };
@@ -237,7 +248,7 @@
     const pending = new Map();
     let sequence = 0, closed = false, completed = false, receivedHello = false, closedError;
 
-    const transport = iframeTransport(frame, messaging, receive, dispose);
+    const transport = iframeTransport(frame, messaging, receive, dispose, definition.id);
 
     function packet(type, requestId, payload = {}) {
       return { protocol: PROTOCOL, sourceId: definition.id, session, type, requestId, ...payload };

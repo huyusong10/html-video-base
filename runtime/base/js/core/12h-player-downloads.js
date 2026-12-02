@@ -10,30 +10,42 @@
       // 例如 zh-Hant-HK 可回退到 zh-Hant、zh，再回退到通用文件。
       return candidate === lang || lang.startsWith(candidate + '-') ? 1 + candidate.length : 0;
     }
+    function isDirectOfflineArchive(link) {
+      return link.type === 'application/zip' || /\.zip(?:[?#]|$)/i.test(link.getAttribute('href') || '');
+    }
+    function isOfflineDownloadAllowed(directArchive) {
+      if (directArchive) return true;
+      // 沙箱不透明源会以 Origin: null 拉取清单且默认禁用 iframe 内 blob 下载，仅允许预打包静态 .zip（<link data-offline-pack type="application/zip">）。
+      return location.protocol !== 'file:' && V._rt.embedding?.mode !== 'sandbox';
+    }
+    function resolveDownloadFilename(id, cfg, entry) {
+      if (id !== 'offline') return (cfg.id || 'presentation') + (id === 'editable' ? '-editable' : '') + '.pptx';
+      return entry.direct ? (cfg.id || 'offline-pack') + '.zip' : null;
+    }
     function discover(cfg) {
       const best = new Map();
       const lang = (V.getActiveLang() || V.getBaseLang()).toLowerCase();
       for (const link of document.querySelectorAll('link[rel~="alternate"][href]')) {
         const id = resourceId(link);
         const rank = languageRank(link, lang);
-        if (id && rank > (best.get(id)?.rank || 0)) best.set(id, { rank, href: link.href });
+        if (id && rank > (best.get(id)?.rank || 0)) best.set(id, { rank, href: link.href, direct: id === 'offline' && isDirectOfflineArchive(link) });
       }
       items = ['image', 'editable', 'offline'].filter(id => best.has(id)).map(id => {
         const key = { image: 'downloadPptxImage', editable: 'downloadPptxEditable', offline: 'downloadOfflinePack' }[id];
-        const filename = id === 'offline' ? null : (cfg.id || 'presentation') + (id === 'editable' ? '-editable' : '') + '.pptx';
-        return { id, label: V.uiStr(key), href: best.get(id).href, filename };
+        const entry = best.get(id);
+        return { id, label: V.uiStr(key), href: entry.href, filename: resolveDownloadFilename(id, cfg, entry) };
       });
     }
     function resourceId(link) {
       if (V.environment.isRecord) return null;
-      if (link.hasAttribute('data-offline-pack')) return location.protocol === 'file:' ? null : 'offline';
+      if (link.hasAttribute('data-offline-pack')) return isOfflineDownloadAllowed(isDirectOfflineArchive(link)) ? 'offline' : null;
       if (!V.pptMode || link.type !== 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return null;
       return link.dataset.pptxMode || 'image';
     }
     async function start(id) {
       const item = items.find(entry => entry.id === id);
       if (!item) throw new RangeError('Unavailable download: ' + id);
-      if (id !== 'offline') {
+      if (id !== 'offline' || item.filename) {
         const anchor = document.createElement('a');
         anchor.href = item.href;
         anchor.download = item.filename;

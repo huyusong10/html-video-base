@@ -37,13 +37,14 @@ function extractCliSubcommands(cliSource) {
 }
 
 test('docs links, CLI commands, bitrate defaults and package exports stay in sync', () => {
+  const refsDir = path.join(PKG_ROOT, 'skills/html-video/references');
+  const referenceDocs = fs.readdirSync(refsDir).filter(f => f.endsWith('.md')).sort().map(f => `skills/html-video/references/${f}`);
   const docsWithLinks = [
     'README.md',
     'README.en.md',
     'CONTRIBUTING.md',
     'skills/html-video/SKILL.md',
-    'skills/html-video/references/configuration-and-audio.md',
-    'skills/html-video/references/player-and-theming.md',
+    ...referenceDocs,
   ];
 
   for (const rel of docsWithLinks) {
@@ -56,6 +57,21 @@ test('docs links, CLI commands, bitrate defaults and package exports stay in syn
     if (rel !== 'skills/html-video/SKILL.md') {
       assert.ok(!content.includes('·'), `${rel}: must not contain middle dot ·`);
     }
+  }
+
+  for (const hostDoc of ['skills/html-video/references/player-host.md', 'skills/html-video/references/player-host.en.md']) {
+    const content = readRel(hostDoc);
+    assert.match(content, /frame-ancestors/);
+    assert.match(content, /sandboxedByHeader/);
+    assert.match(content, /@font-face/);
+    assert.doesNotMatch(content, /(?:import|导入).*base\/js\/player-host\.mjs/);
+  }
+
+  const policySrc = readRel('runtime/base/js/src/embedding-policy.js');
+  const sdkSrc = readRel('runtime/base/js/player-host.mjs');
+  for (const token of ["STANDARD: 'standard'", "SANDBOX: 'sandbox'", "'html-video-mode'", "'html-video-host-origin'"]) {
+    assert.ok(policySrc.includes(token), `embedding-policy.js missing protocol token: ${token}`);
+    assert.ok(sdkSrc.includes(token), `player-host.mjs missing protocol token: ${token}`);
   }
 
   for (const readmeRel of ['README.md', 'README.en.md']) {

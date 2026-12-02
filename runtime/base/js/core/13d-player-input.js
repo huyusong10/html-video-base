@@ -51,7 +51,10 @@
       S.webFull = Boolean(on);
       syncParentFrameFull(S.webFull);
       syncFullUI();
-      try { window.parent.postMessage({ type: 'video:webfull', active: S.webFull }, '*'); } catch {}
+      // 外部托管底栏和沙箱模式改由专用 MessagePort display 能力协调全屏，停发旧的通配 postMessage 广播。
+      if (!S.externalControls && V._rt.embedding?.mode !== 'sandbox') {
+        try { window.parent.postMessage({ type: 'video:webfull', active: S.webFull }, '*'); } catch {}
+      }
     }
 
     function fallbackWebFull(toggleMode) {

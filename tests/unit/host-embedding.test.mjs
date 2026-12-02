@@ -7,24 +7,34 @@ import { connectPlayer, playerUrl } from '../../runtime/base/js/player-host.mjs'
 const origin = 'https://host.test';
 const scope = { origin, location: { href: origin + '/embed' } };
 
-function hostFixture() {
+function hostFixture({ sandbox = null } = {}) {
   const parentEvents = new Map();
   const frameEvents = new Map();
   const messages = [];
+  const clicks = [];
+  const tokens = sandbox === null ? [] : String(sandbox).trim().split(/\s+/).filter(Boolean);
   const document = {
     baseURI: scope.location.href,
     defaultView: { addEventListener: (name, fn) => parentEvents.set(name, fn), removeEventListener: name => parentEvents.delete(name) },
-    createElement: () => ({ remove() {} }),
+    createElement: tag => ({
+      tag,
+      click() { clicks.push({ href: this.href, download: this.download, rel: this.rel }); },
+      remove() {},
+    }),
+    body: { append() {} },
     head: { append() {} },
     addEventListener() {},
     removeEventListener() {},
   };
   const iframe = {
     src: origin + '/video', ownerDocument: document, contentWindow: { postMessage: (...args) => messages.push(args) },
+    hasAttribute: name => name === 'sandbox' && sandbox !== null,
+    getAttribute: name => (name === 'sandbox' ? sandbox : null),
+    sandbox: { contains: token => tokens.includes(token) },
     addEventListener: (name, fn) => frameEvents.set(name, fn),
     removeEventListener: name => frameEvents.delete(name), toggleAttribute() {}, removeAttribute() {},
   };
-  return { iframe, messages, parentEvents, frameEvents };
+  return { iframe, messages, parentEvents, frameEvents, clicks };
 }
 
 class TestPort {
@@ -48,16 +58,22 @@ async function withChannels(fn) {
   try { await fn(); } finally { globalThis.MessageChannel = original; }
 }
 
-const ready = mode => ({ type: 'ready', mode, methods: { display: [] }, snapshots: { display: {} } });
+const ready = (mode, extras = {}) => ({
+  type: 'ready',
+  mode,
+  methods: { display: [], downloads: ['start', 'cancel'], ...extras.methods },
+  snapshots: { display: {}, downloads: { items: [], status: 'idle', percent: 0, error: null }, ...extras.snapshots },
+});
 
-test('playerUrl declares sandbox before navigation and preserves existing startup state', () => {
-  const url = new URL(playerUrl('/video?controls=external#chapter=first', { mode: 'sandbox', window: scope }));
+test('playerUrl declares sandbox before navigation and preserves plain anchors and key/value params', () => {
+  const url = new URL(playerUrl('/video?controls=external#intro&chapter=first', { mode: 'sandbox', window: scope }));
   assert.equal(url.searchParams.get('controls'), 'external');
+  assert.equal(url.hash.startsWith('#intro&chapter=first&'), true);
   const hash = new URLSearchParams(url.hash.slice(1));
-  assert.equal(hash.get('chapter'), 'first');
   assert.equal(hash.get('html-video-mode'), 'sandbox');
   assert.equal(hash.get('html-video-host-origin'), origin);
   const standard = new URL(playerUrl(url, { window: scope }));
+  assert.equal(standard.hash.startsWith('#intro&chapter=first&'), true);
   assert.equal(new URLSearchParams(standard.hash.slice(1)).get('html-video-mode'), 'standard');
   assert.equal(new URLSearchParams(standard.hash.slice(1)).has('html-video-host-origin'), false);
   assert.throws(() => playerUrl('/video', { mode: 'auto', window: scope }), /Unknown/);
@@ -78,8 +94,64 @@ test('standard SDK preserves exact-origin and legacy ready behavior', async () =
   assert.equal(port.closed, true);
 }));
 
+test('connectPlayer fails fast when iframe sandbox attribute conflicts with declared mode', async () => withChannels(async () => {
+  const opaqueFrame = hostFixture({ sandbox: 'allow-scripts' });
+  assert.throws(() => connectPlayer(opaqueFrame.iframe), /mode: "sandbox"/);
+  assert.equal(opaqueFrame.messages.length, 0);
+
+  const plainFrame = hostFixture();
+  assert.throws(() => connectPlayer(plainFrame.iframe, { mode: 'sandbox' }), /sandboxedByHeader/);
+  assert.equal(plainFrame.messages.length, 0);
+
+  const permissiveFrame = hostFixture({ sandbox: 'allow-scripts allow-same-origin' });
+  assert.throws(() => connectPlayer(permissiveFrame.iframe, { mode: 'sandbox' }), /without allow-same-origin/);
+  assert.equal(permissiveFrame.messages.length, 0);
+
+  const headerSandboxed = hostFixture();
+  headerSandboxed.iframe.src = playerUrl(headerSandboxed.iframe.src, { mode: 'sandbox', window: scope });
+  const connection = connectPlayer(headerSandboxed.iframe, { mode: 'sandbox', sandboxedByHeader: true });
+  assert.equal(headerSandboxed.messages[0][1], '*');
+  TestChannel.last.port1.onmessage({ data: ready('sandbox') });
+  assert.ok(await connection.whenReady());
+  connection.disconnect();
+}));
+
+test('sandbox SDK proxies safe same-origin downloads in host without port RPC and blocks unsafe URLs', async () => withChannels(async () => {
+  const { iframe, clicks } = hostFixture({ sandbox: 'allow-scripts' });
+  iframe.src = playerUrl(iframe.src, { mode: 'sandbox', window: scope });
+  const connection = connectPlayer(iframe, { mode: 'sandbox' });
+  const port = TestChannel.last.port1;
+  port.onmessage({
+    data: ready('sandbox', {
+      snapshots: {
+        downloads: {
+          items: [
+            { id: 'image', label: 'PPTX', href: `${origin}/demo/demo.pptx`, filename: 'demo.pptx' },
+            { id: 'offline', label: 'ZIP', href: `${origin}/demo/demo.zip`, filename: 'demo.zip' },
+            { id: 'evil-cross', label: 'Evil', href: 'https://evil.test/steal.pptx', filename: 'evil.pptx' },
+            { id: 'evil-proto', label: 'Proto', href: 'javascript:alert(1)', filename: 'x.pptx' },
+          ],
+          status: 'idle', percent: 0, error: null,
+        },
+      },
+    }),
+  });
+  const player = await connection.whenReady();
+  const rpcBefore = port.messages.length;
+  await player.downloads.start('image');
+  await player.downloads.start('offline');
+  assert.equal(port.messages.length, rpcBefore);
+  assert.deepEqual(clicks, [
+    { href: `${origin}/demo/demo.pptx`, download: 'demo.pptx', rel: 'noopener' },
+    { href: `${origin}/demo/demo.zip`, download: 'demo.zip', rel: 'noopener' },
+  ]);
+  await assert.rejects(() => player.downloads.start('evil-cross'), { name: 'SecurityError' });
+  await assert.rejects(() => player.downloads.start('evil-proto'), { name: 'SecurityError' });
+  connection.disconnect();
+}));
+
 test('sandbox SDK requires matching ready and never falls back to standard', async () => withChannels(async () => {
-  const { iframe, messages } = hostFixture();
+  const { iframe, messages } = hostFixture({ sandbox: 'allow-scripts' });
   iframe.src = playerUrl(iframe.src, { mode: 'sandbox', window: scope });
   const connection = connectPlayer(iframe, { mode: 'sandbox' });
   assert.equal(messages[0][1], '*');
@@ -93,7 +165,7 @@ test('sandbox SDK requires matching ready and never falls back to standard', asy
 }));
 
 test('sandbox restored notifications bind source, origin and declared mode', async () => withChannels(async () => {
-  const { iframe, messages, parentEvents } = hostFixture();
+  const { iframe, messages, parentEvents } = hostFixture({ sandbox: 'allow-scripts' });
   iframe.src = playerUrl(iframe.src, { mode: 'sandbox', window: scope });
   assert.throws(() => connectPlayer(iframe), /startup mode/);
   const connection = connectPlayer(iframe, { mode: 'sandbox' });

@@ -25,7 +25,7 @@ Each group exposes a synchronous `getSnapshot()` and `subscribe(listener)`. Snap
 
 ## Parent window SDK
 
-Same-origin parents can connect directly. For cross-origin use, set the trusted HTTP(S) parent origins in the course's own `V.config.hostOrigins` array. Include any non-default port. Import the SDK from npm or directly from the deployed `base/js/player-host.mjs`.
+Same-origin parents can connect directly. For cross-origin use, set the trusted HTTP(S) parent origins in the course's own `V.config.hostOrigins` array. Include any non-default port. Import the SDK from npm (`html-video-base/host`) or host `player-host.mjs` on a parent-controlled origin. Static course bundles exclude `player-host.mjs`, and hosts should never import control SDK scripts from untrusted sandboxed course directories.
 
 ```js
 import { connectPlayer } from 'html-video-base/host';
@@ -44,14 +44,14 @@ Attach the iframe and set its source before connecting. The optional fullscreen 
 
 ### Explicit host embedding modes
 
-`connectPlayer(iframe, { mode })` accepts `'standard'` (default) and `'sandbox'`. Sandbox mode stays off by default and never silently falls back from a failed handshake; it is typically used for isolated intranet hosting under `<iframe sandbox="allow-scripts">` where document `origin` is `'null'`.
+`connectPlayer(iframe, { mode, sandboxedByHeader })` accepts `'standard'` (default) and `'sandbox'`. Sandbox mode stays off by default and never silently falls back from a failed handshake; it is used for single-origin hosting under `<iframe sandbox="allow-scripts">` where document `origin` is `'null'`. `connectPlayer` validates the iframe's `sandbox` attribute synchronously before sending the handshake: `standard` rejects opaque `sandbox` iframes, `sandbox` rejects `allow-same-origin`, and `sandbox` also rejects iframes without a `sandbox` attribute unless `sandboxedByHeader: true` is passed when isolation is enforced via HTTP `Content-Security-Policy: sandbox allow-scripts`.
 
 | Mode | Browser origin | Handshake checks |
 | :--- | :--- | :--- |
-| `standard` | Page keeps its real HTTP(S) origin | Exact origin plus same-origin or `V.config.hostOrigins` check |
-| `sandbox` | Opaque origin (`'null'`) | Verifies expected parent/child window, pre-navigation host origin, and mode; still checks explicit `V.config.hostOrigins` for URL declarations; exchanges messages strictly over a dedicated `MessagePort` |
+| `standard` | Page keeps its real HTTP(S) origin | Exact origin, non-opaque sandbox check, plus same-origin or `V.config.hostOrigins` check |
+| `sandbox` | Opaque origin (`'null'`) | Verifies synchronous sandbox state (or `sandboxedByHeader`), expected parent/child window, pre-navigation host origin, and mode; still checks explicit `V.config.hostOrigins` for URL declarations; exchanges messages strictly over a dedicated `MessagePort` |
 
-Call `playerUrl()` before setting `iframe.src`. The declaration writes `html-video-mode` into the URL fragment (plus `html-video-host-origin` in sandbox mode) while keeping query parameters and existing fragment entries:
+Call `playerUrl()` before setting `iframe.src`. The declaration writes `html-video-mode` into the URL fragment (plus `html-video-host-origin` in sandbox mode) while keeping query parameters, plain anchors such as `#intro`, and existing key/value fragment entries:
 
 ```js
 import { connectPlayer, playerUrl } from 'html-video-base/host';
@@ -65,17 +65,22 @@ const player = await connection.whenReady();
 
 Servers can also inject `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://host.example' }` before loading runtime scripts; this takes precedence over URL fragment declarations. Always reload the iframe when switching modes rather than mutating the hash in place. Child frames created via `V.iframeSource` inherit the sandbox policy automatically.
 
-#### Sandbox capability boundary
+#### Single-origin sandbox deployment requirements
 
-Under `sandbox="allow-scripts"` (without `allow-same-origin`), browser opaque-origin restrictions apply:
+Under `sandbox="allow-scripts"` (without `allow-same-origin`), browser opaque-origin restrictions apply and hosting teams must enforce these boundaries:
+
+1. **Server security headers**: Do not rely solely on client `<iframe sandbox>` attributes and URL fragments in single-origin deployments. Course servers must send `Content-Security-Policy: frame-ancestors <allowed hosts>`, optionally combined with `CSP: sandbox allow-scripts` or server-injected `globalThis.__htmlVideoHostConfig` and `frame-src` restrictions for nested frames.
+2. **Static asset CORS rules**: ES Modules (including `import '../base/js/gl.js'`), `@font-face` custom fonts, and `fetch()` requests from opaque documents carry `Origin: null` and require CORS. Configure gateways to emit `Access-Control-Allow-Origin: *` strictly for public static assets (never reflect `Origin: null` on authenticated endpoints), or forbid ES Modules and custom fonts in sandboxed courses.
+3. **Host SDK isolation**: Bundle `html-video-base/host` or serve `player-host.mjs` from a parent-owned trusted origin, never from an untrusted course package directory.
+4. **Legacy child-frame deprecation**: The `V.iframeSource` `window.postMessage` fallback for un-upgraded child pages remains `standard`-only (with a deprecation warning) and is scheduled for removal in `3.0`.
 
 | Capability | Sandbox behavior | Host or server requirement |
 | :--- | :--- | :--- |
-| Host control and `V.iframeSource` | Supported | Runs over dedicated `MessagePort` channels |
-| Preferences and resume storage | Silently skipped | `localStorage` is disabled; persist snapshots in the host if needed |
-| PPTX and offline downloads | Blocked by default | Grant `allow-downloads` on the iframe if downloads are required |
-| `fetch` / offline manifest loading | Sent with `Origin: null` | Configure server CORS headers accordingly |
-| `?t=` deep links | Internal hash params stripped | `html-video-mode` and `html-video-host-origin` are excluded from `getDeepLink()` |
+| Host control and `V.iframeSource` | Supported | Runs over dedicated `MessagePort` channels; suppresses legacy wildcard `video:webfull` broadcasts in external or sandbox mode |
+| Preferences and resume storage | Silently skipped | `localStorage` is disabled; persist `speed`, `audio`, `subtitles`, and `timeline` snapshots in the host per user and restore via commands after `whenReady()` |
+| PPTX and offline downloads | Host-proxied files, manifests hidden | PPTX and prebuilt static `.zip` packages (`<link rel="alternate" data-offline-pack type="application/zip">`) are downloaded safely from the parent document by the host SDK (matching the course origin, no `allow-downloads` needed; cross-origin servers should emit `Content-Disposition: attachment`); manifest-based client-zipped packs are hidden automatically |
+| ES Modules, `@font-face`, and `fetch` | Sent with `Origin: null` | Static gateways must serve `Access-Control-Allow-Origin: *` for public static assets |
+| `?t=` deep links and mode links | Internal hash params stripped | `navigation.getDeepLink()` and `presentation.getModeLink()` strip `html-video-mode` and `html-video-host-origin` while preserving plain anchors |
 
 Remote commands return promises. Snapshots and subscriptions remain synchronous in the parent. Invoke fullscreen from a user gesture in the parent. Browser playback policies may require an additional gesture in the course document to unblock audio.
 

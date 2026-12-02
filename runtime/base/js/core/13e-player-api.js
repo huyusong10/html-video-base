@@ -6,7 +6,7 @@
     const rt = V._rt;
     const getUiCfg = rt.ui.getUiCfg;
 
-    function presentationUrl(mode) {
+    function navigationPresentationUrl(mode) {
       if (!S.catalog.ppt || RECORD || !['ppt', 'interactive'].includes(mode)) throw new RangeError('Unavailable mode: ' + mode);
       const url = new URL(location.href);
       for (const key of ['t', 'page', 'autoplay', '_hmr']) url.searchParams.delete(key);
@@ -20,7 +20,13 @@
         if (lang && V.isSecondaryLocale(lang)) url.searchParams.set('lang', lang);
         else url.searchParams.delete('lang');
       }
-      return url.href;
+      return url;
+    }
+
+    // 对外分享的模式链接必须剥离沙箱启动 hash，内部 setMode 跳转仍保留以支持同 iframe 重连。
+    function presentationUrl(mode) {
+      const url = navigationPresentationUrl(mode);
+      return (rt.embedding?.stripUrl(url) || url).href;
     }
 
     function controlLabel(control) {
@@ -155,7 +161,7 @@
     }
 
     function switchPresentation(mode) {
-      const url = presentationUrl(mode);
+      const url = navigationPresentationUrl(mode).href;
       if (mode === V.environment.mode) return;
       if (!V.pptMode) fn.pause();
       location.href = url;

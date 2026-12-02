@@ -1,5 +1,123 @@
 /* HTML Video Base v2.0 · Microkernel Runtime (Auto-assembled from runtime/base/js/core/*.js) */
 
+/* core/embedding：宿主显式声明的嵌入策略（由 src/embedding-policy.js 组装注入） */
+(function (root) {
+/* 宿主显式声明的嵌入策略工厂：默认关闭沙箱并保持 standard，不污染调用方全局状态。 */
+function createEmbeddingPolicy(root) {
+  const MODES = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
+  const modeParameter = 'html-video-mode';
+  const hostParameter = 'html-video-host-origin';
+  const excludedHashKeys = new Set([modeParameter, hostParameter]);
+
+  function exactOrigin(value, opaqueAllowed) {
+    if (opaqueAllowed && value === 'null') return value;
+    if (typeof value !== 'string') throw new TypeError('An exact host origin is required');
+    const url = new URL(value);
+    if (!['https:', 'http:'].includes(url.protocol) || url.origin !== value) {
+      throw new TypeError('An exact HTTP(S) host origin is required');
+    }
+    return value;
+  }
+
+  function decodeHashKey(token) {
+    const eqIndex = token.indexOf('=');
+    const rawKey = (eqIndex < 0 ? token : token.slice(0, eqIndex)).replace(/\+/g, ' ');
+    try {
+      return decodeURIComponent(rawKey);
+    } catch {
+      return rawKey;
+    }
+  }
+
+  function keptHashTokens(hash, excludedKeys = excludedHashKeys) {
+    const raw = (hash || '').replace(/^#/, '');
+    if (!raw) return [];
+    // 按原文逐段过滤控制参数，确保 #intro 等普通锚点不会被 URLSearchParams 改写成 #intro=。
+    return raw.split('&').filter(token => token && !excludedKeys.has(decodeHashKey(token)));
+  }
+
+  function stripUrl(url) {
+    const tokens = keptHashTokens(url.hash);
+    url.hash = tokens.length ? `#${tokens.join('&')}` : '';
+    return url;
+  }
+
+  function applyEmbeddingHash(url, mode, host) {
+    const tokens = keptHashTokens(url.hash);
+    const serialized = new URLSearchParams();
+    serialized.set(modeParameter, mode);
+    if (mode === MODES.SANDBOX) serialized.set(hostParameter, host);
+    url.hash = `#${[...tokens, serialized.toString()].join('&')}`;
+    return url;
+  }
+
+  function declaration() {
+    const preset = root.__htmlVideoHostConfig;
+    const hash = root.location?.hash || '';
+    const parameters = typeof URLSearchParams === 'undefined' ? null : new URLSearchParams(hash.slice(1));
+    if (preset !== undefined) {
+      if (!preset || typeof preset !== 'object') throw new TypeError('Invalid host configuration');
+      return { source: 'config', mode: preset.mode, hostOrigin: preset.hostOrigin };
+    }
+    const mode = parameters?.get(modeParameter);
+    const hostOrigin = parameters?.get(hostParameter);
+    const hasParam = mode !== null || hostOrigin !== null;
+    return { source: hasParam ? 'url' : 'default', mode, hostOrigin };
+  }
+
+  function readPolicy() {
+    const configured = declaration();
+    const mode = configured.mode ?? MODES.STANDARD;
+    if (!Object.values(MODES).includes(mode)) throw new TypeError('Unknown player embedding mode');
+    const host = configured.hostOrigin;
+    const hostOrigin = host == null ? null : exactOrigin(host, mode === MODES.SANDBOX);
+    if (mode === MODES.SANDBOX && hostOrigin === null) throw new TypeError('Sandbox mode requires a declared host origin');
+    return { source: configured.source, mode, hostOrigin, error: null };
+  }
+
+  // 解析异常延后到 validate() 阶段抛出，避免 URL 带脏 fragment 时直接打断 engine.js 全局初始化。
+  function loadPolicy() {
+    try {
+      return readPolicy();
+    } catch (error) {
+      return { source: 'invalid', mode: null, hostOrigin: null, error };
+    }
+  }
+
+  const policy = loadPolicy();
+
+  function validate() {
+    if (policy.error) throw policy.error;
+    if (policy.mode === MODES.SANDBOX && root.origin !== 'null') {
+      throw new DOMException('Sandbox mode requires an opaque document origin', 'SecurityError');
+    }
+    const http = root.location && ['https:', 'http:'].includes(root.location.protocol);
+    if (policy.mode === MODES.STANDARD && http && root.origin === 'null') {
+      throw new DOMException('Opaque documents require explicit sandbox mode', 'SecurityError');
+    }
+  }
+
+  function childUrl(url) {
+    if (policy.error) throw policy.error;
+    if (policy.mode !== MODES.SANDBOX) return url;
+    validate();
+    return applyEmbeddingHash(url, MODES.SANDBOX, 'null');
+  }
+
+  return Object.freeze({
+    ...policy,
+    modes: MODES,
+    modeParameter,
+    hostParameter,
+    validate,
+    childUrl,
+    stripUrl,
+  });
+}
+const V = root.V = root.V || {};
+(V._rt = V._rt || {}).embedding = createEmbeddingPolicy(root);
+})(globalThis);
+
 /* core/01-registry.js · 微内核注册表与开放扩展契约（Plugin / Transition / Control / Preset / Layer / Locale） */
 (function (V) {
   const rt = (V._rt = V._rt || {});
@@ -859,84 +977,6 @@
     document.documentElement.setAttribute('dir', V.isRtlLang(lang) ? 'rtl' : 'ltr');
   };
 })(globalThis.V = globalThis.V || {});
-
-/* 宿主显式声明的嵌入策略，默认关闭沙箱并保持 standard，在播放器与受管子画面初始化前就绪。 */
-(function (root) {
-  const V = root.V = root.V || {};
-  const runtime = V._rt = V._rt || {};
-  const MODES = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
-  const modeParameter = 'html-video-mode';
-  const hostParameter = 'html-video-host-origin';
-
-  function exactOrigin(value, opaqueAllowed) {
-    if (opaqueAllowed && value === 'null') return value;
-    if (typeof value !== 'string') throw new TypeError('An exact host origin is required');
-    const url = new URL(value);
-    if (!['https:', 'http:'].includes(url.protocol) || url.origin !== value) {
-      throw new TypeError('An exact HTTP(S) host origin is required');
-    }
-    return value;
-  }
-
-  function declaration() {
-    const preset = root.__htmlVideoHostConfig;
-    const hash = root.location?.hash || '';
-    const parameters = typeof URLSearchParams === 'undefined' ? null : new URLSearchParams(hash.slice(1));
-    if (preset !== undefined) {
-      if (!preset || typeof preset !== 'object') throw new TypeError('Invalid host configuration');
-      return { source: 'config', mode: preset.mode, hostOrigin: preset.hostOrigin };
-    }
-    const mode = parameters?.get(modeParameter);
-    const hostOrigin = parameters?.get(hostParameter);
-    const hasParam = mode !== null || hostOrigin !== null;
-    return { source: hasParam ? 'url' : 'default', mode, hostOrigin };
-  }
-
-  function readPolicy() {
-    const configured = declaration();
-    const mode = configured.mode ?? MODES.STANDARD;
-    if (!Object.values(MODES).includes(mode)) throw new TypeError('Unknown player embedding mode');
-    const host = configured.hostOrigin;
-    const hostOrigin = host == null ? null : exactOrigin(host, mode === MODES.SANDBOX);
-    if (mode === MODES.SANDBOX && hostOrigin === null) throw new TypeError('Sandbox mode requires a declared host origin');
-    return { source: configured.source, mode, hostOrigin, error: null };
-  }
-
-  // 解析异常延后到 validate() 阶段抛出，避免 URL 带脏 fragment 时直接打断 engine.js 全局初始化。
-  function loadPolicy() {
-    try {
-      return readPolicy();
-    } catch (error) {
-      return { source: 'invalid', mode: null, hostOrigin: null, error };
-    }
-  }
-
-  const policy = loadPolicy();
-
-  function validate() {
-    if (policy.error) throw policy.error;
-    if (policy.mode === MODES.SANDBOX && root.origin !== 'null') {
-      throw new DOMException('Sandbox mode requires an opaque document origin', 'SecurityError');
-    }
-    const http = root.location && ['https:', 'http:'].includes(root.location.protocol);
-    if (policy.mode === MODES.STANDARD && http && root.origin === 'null') {
-      throw new DOMException('Opaque documents require explicit sandbox mode', 'SecurityError');
-    }
-  }
-
-  function childUrl(url) {
-    if (policy.error) throw policy.error;
-    if (policy.mode !== MODES.SANDBOX) return url;
-    validate();
-    const parameters = new URLSearchParams(url.hash.slice(1));
-    parameters.set(modeParameter, MODES.SANDBOX);
-    parameters.set(hostParameter, 'null');
-    url.hash = parameters.toString();
-    return url;
-  }
-
-  runtime.embedding = Object.freeze({ ...policy, modes: MODES, validate, childUrl });
-})(globalThis);
 
 /* core/02-math.js · 纯函数插值、缓动与时间窗口数学原语 */
 (function (V) {
@@ -4622,9 +4662,16 @@
     return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   }
 
-  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面）。
-  // 当存量独立子页面全部升级为支持 MessagePort 的 frame-client.js 后，可移除 legacy 及全局 window.onmessage 业务分支。
-  function iframeTransport(frame, messaging, receive, disconnected) {
+  const warnedLegacySources = new Set();
+
+  function warnDeprecatedLegacy(sourceId) {
+    if (warnedLegacySources.has(sourceId)) return;
+    warnedLegacySources.add(sourceId);
+    console?.warn?.(`[html-video] iframeSource "${sourceId}" fell back to deprecated window.postMessage protocol; upgrade child frame to frame-client.js (MessagePort). Legacy fallback is scheduled for removal in v3.0.`);
+  }
+
+  // 传输状态机：pending -> port（MessagePort 专通道）或 legacy（仅 standard 模式下兼容未升级旧子页面，计划于 v3.0 移除）。
+  function iframeTransport(frame, messaging, receive, disconnected, sourceId) {
     let port = null, kind = 'pending';
 
     function close() {
@@ -4658,7 +4705,11 @@
         if (messaging.isSandbox || kind === 'port') return;
         const originOk = messaging.isLocalFile ? isLocalFileOrigin(event.origin) : event.origin === messaging.acceptOrigin;
         if (event.source !== frame.contentWindow || !originOk) return;
-        if (receive(event.data)) { kind = 'legacy'; close(); }
+        if (receive(event.data)) {
+          kind = 'legacy';
+          warnDeprecatedLegacy(sourceId);
+          close();
+        }
       },
       close,
     };
@@ -4672,7 +4723,7 @@
     const pending = new Map();
     let sequence = 0, closed = false, completed = false, receivedHello = false, closedError;
 
-    const transport = iframeTransport(frame, messaging, receive, dispose);
+    const transport = iframeTransport(frame, messaging, receive, dispose, definition.id);
 
     function packet(type, requestId, payload = {}) {
       return { protocol: PROTOCOL, sourceId: definition.id, session, type, requestId, ...payload };
@@ -5346,30 +5397,42 @@
       // 例如 zh-Hant-HK 可回退到 zh-Hant、zh，再回退到通用文件。
       return candidate === lang || lang.startsWith(candidate + '-') ? 1 + candidate.length : 0;
     }
+    function isDirectOfflineArchive(link) {
+      return link.type === 'application/zip' || /\.zip(?:[?#]|$)/i.test(link.getAttribute('href') || '');
+    }
+    function isOfflineDownloadAllowed(directArchive) {
+      if (directArchive) return true;
+      // 沙箱不透明源会以 Origin: null 拉取清单且默认禁用 iframe 内 blob 下载，仅允许预打包静态 .zip（<link data-offline-pack type="application/zip">）。
+      return location.protocol !== 'file:' && V._rt.embedding?.mode !== 'sandbox';
+    }
+    function resolveDownloadFilename(id, cfg, entry) {
+      if (id !== 'offline') return (cfg.id || 'presentation') + (id === 'editable' ? '-editable' : '') + '.pptx';
+      return entry.direct ? (cfg.id || 'offline-pack') + '.zip' : null;
+    }
     function discover(cfg) {
       const best = new Map();
       const lang = (V.getActiveLang() || V.getBaseLang()).toLowerCase();
       for (const link of document.querySelectorAll('link[rel~="alternate"][href]')) {
         const id = resourceId(link);
         const rank = languageRank(link, lang);
-        if (id && rank > (best.get(id)?.rank || 0)) best.set(id, { rank, href: link.href });
+        if (id && rank > (best.get(id)?.rank || 0)) best.set(id, { rank, href: link.href, direct: id === 'offline' && isDirectOfflineArchive(link) });
       }
       items = ['image', 'editable', 'offline'].filter(id => best.has(id)).map(id => {
         const key = { image: 'downloadPptxImage', editable: 'downloadPptxEditable', offline: 'downloadOfflinePack' }[id];
-        const filename = id === 'offline' ? null : (cfg.id || 'presentation') + (id === 'editable' ? '-editable' : '') + '.pptx';
-        return { id, label: V.uiStr(key), href: best.get(id).href, filename };
+        const entry = best.get(id);
+        return { id, label: V.uiStr(key), href: entry.href, filename: resolveDownloadFilename(id, cfg, entry) };
       });
     }
     function resourceId(link) {
       if (V.environment.isRecord) return null;
-      if (link.hasAttribute('data-offline-pack')) return location.protocol === 'file:' ? null : 'offline';
+      if (link.hasAttribute('data-offline-pack')) return isOfflineDownloadAllowed(isDirectOfflineArchive(link)) ? 'offline' : null;
       if (!V.pptMode || link.type !== 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return null;
       return link.dataset.pptxMode || 'image';
     }
     async function start(id) {
       const item = items.find(entry => entry.id === id);
       if (!item) throw new RangeError('Unavailable download: ' + id);
-      if (id !== 'offline') {
+      if (id !== 'offline' || item.filename) {
         const anchor = document.createElement('a');
         anchor.href = item.href;
         anchor.download = item.filename;
@@ -6635,7 +6698,10 @@
       S.webFull = Boolean(on);
       syncParentFrameFull(S.webFull);
       syncFullUI();
-      try { window.parent.postMessage({ type: 'video:webfull', active: S.webFull }, '*'); } catch {}
+      // 外部托管底栏和沙箱模式改由专用 MessagePort display 能力协调全屏，停发旧的通配 postMessage 广播。
+      if (!S.externalControls && V._rt.embedding?.mode !== 'sandbox') {
+        try { window.parent.postMessage({ type: 'video:webfull', active: S.webFull }, '*'); } catch {}
+      }
     }
 
     function fallbackWebFull(toggleMode) {
@@ -6999,7 +7065,7 @@
     const rt = V._rt;
     const getUiCfg = rt.ui.getUiCfg;
 
-    function presentationUrl(mode) {
+    function navigationPresentationUrl(mode) {
       if (!S.catalog.ppt || RECORD || !['ppt', 'interactive'].includes(mode)) throw new RangeError('Unavailable mode: ' + mode);
       const url = new URL(location.href);
       for (const key of ['t', 'page', 'autoplay', '_hmr']) url.searchParams.delete(key);
@@ -7013,7 +7079,13 @@
         if (lang && V.isSecondaryLocale(lang)) url.searchParams.set('lang', lang);
         else url.searchParams.delete('lang');
       }
-      return url.href;
+      return url;
+    }
+
+    // 对外分享的模式链接必须剥离沙箱启动 hash，内部 setMode 跳转仍保留以支持同 iframe 重连。
+    function presentationUrl(mode) {
+      const url = navigationPresentationUrl(mode);
+      return (rt.embedding?.stripUrl(url) || url).href;
     }
 
     function controlLabel(control) {
@@ -7148,7 +7220,7 @@
     }
 
     function switchPresentation(mode) {
-      const url = presentationUrl(mode);
+      const url = navigationPresentationUrl(mode).href;
       if (mode === V.environment.mode) return;
       if (!V.pptMode) fn.pause();
       location.href = url;
@@ -8129,13 +8201,7 @@
   }
 
   function stripEmbeddingHashParams(u) {
-    const raw = u.hash.slice(1);
-    if (!raw || (!raw.includes('html-video-mode') && !raw.includes('html-video-host-origin'))) return;
-    const hp = new URLSearchParams(raw);
-    hp.delete('html-video-mode');
-    hp.delete('html-video-host-origin');
-    const next = hp.toString();
-    u.hash = next ? `#${next}` : '';
+    V._rt.embedding?.stripUrl?.(u);
   }
 
   function getDeepLink(targetSec) {

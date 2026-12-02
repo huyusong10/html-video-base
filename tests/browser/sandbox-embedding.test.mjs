@@ -78,7 +78,9 @@ async function fixture() {
 async function checkMode(browser, origin, mode, legacy = false) {
   const page = await browser.newPage();
   const errors = [];
+  const warnings = [];
   page.on('pageerror', error => errors.push(error.message));
+  page.on('console', msg => { if (msg.type() === 'warning') warnings.push(msg.text()); });
   try {
     await page.goto(`${origin}/?mode=${mode}&legacy=${legacy}`);
     const course = page.frames().find(frame => frame.url().includes('/entry.html'));
@@ -90,6 +92,9 @@ async function checkMode(browser, origin, mode, legacy = false) {
     if (!legacy) {
       assert.equal(await child.evaluate(() => windowRequests), 0);
       assert.ok(await child.evaluate(() => portRequests > 0));
+      assert.equal(warnings.some(text => text.includes('deprecated window.postMessage')), false);
+    } else {
+      assert.equal(warnings.some(text => text.includes('deprecated window.postMessage') && text.includes('v3.0')), true);
     }
     if (!legacy) assert.equal(await child.evaluate(() => new URLSearchParams(location.hash.slice(1)).get('html-video-mode') || 'standard'), mode);
     assert.deepEqual(errors, []);

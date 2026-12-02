@@ -91,13 +91,7 @@
   }
 
   function stripEmbeddingHashParams(u) {
-    const raw = u.hash.slice(1);
-    if (!raw || (!raw.includes('html-video-mode') && !raw.includes('html-video-host-origin'))) return;
-    const hp = new URLSearchParams(raw);
-    hp.delete('html-video-mode');
-    hp.delete('html-video-host-origin');
-    const next = hp.toString();
-    u.hash = next ? `#${next}` : '';
+    V._rt.embedding?.stripUrl?.(u);
   }
 
   function getDeepLink(targetSec) {

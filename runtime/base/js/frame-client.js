@@ -2,15 +2,12 @@
 
 (function (root) {
 
-const policyScope = { location: root.location, origin: root.origin, __htmlVideoHostConfig: root.__htmlVideoHostConfig };
-
-/* 宿主显式声明的嵌入策略，默认关闭沙箱并保持 standard，在播放器与受管子画面初始化前就绪。 */
-(function (root) {
-  const V = root.V = root.V || {};
-  const runtime = V._rt = V._rt || {};
+/* 宿主显式声明的嵌入策略工厂：默认关闭沙箱并保持 standard，不污染调用方全局状态。 */
+function createEmbeddingPolicy(root) {
   const MODES = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
   const modeParameter = 'html-video-mode';
   const hostParameter = 'html-video-host-origin';
+  const excludedHashKeys = new Set([modeParameter, hostParameter]);
 
   function exactOrigin(value, opaqueAllowed) {
     if (opaqueAllowed && value === 'null') return value;
@@ -20,6 +17,38 @@ const policyScope = { location: root.location, origin: root.origin, __htmlVideoH
       throw new TypeError('An exact HTTP(S) host origin is required');
     }
     return value;
+  }
+
+  function decodeHashKey(token) {
+    const eqIndex = token.indexOf('=');
+    const rawKey = (eqIndex < 0 ? token : token.slice(0, eqIndex)).replace(/\+/g, ' ');
+    try {
+      return decodeURIComponent(rawKey);
+    } catch {
+      return rawKey;
+    }
+  }
+
+  function keptHashTokens(hash, excludedKeys = excludedHashKeys) {
+    const raw = (hash || '').replace(/^#/, '');
+    if (!raw) return [];
+    // 按原文逐段过滤控制参数，确保 #intro 等普通锚点不会被 URLSearchParams 改写成 #intro=。
+    return raw.split('&').filter(token => token && !excludedKeys.has(decodeHashKey(token)));
+  }
+
+  function stripUrl(url) {
+    const tokens = keptHashTokens(url.hash);
+    url.hash = tokens.length ? `#${tokens.join('&')}` : '';
+    return url;
+  }
+
+  function applyEmbeddingHash(url, mode, host) {
+    const tokens = keptHashTokens(url.hash);
+    const serialized = new URLSearchParams();
+    serialized.set(modeParameter, mode);
+    if (mode === MODES.SANDBOX) serialized.set(hostParameter, host);
+    url.hash = `#${[...tokens, serialized.toString()].join('&')}`;
+    return url;
   }
 
   function declaration() {
@@ -72,15 +101,19 @@ const policyScope = { location: root.location, origin: root.origin, __htmlVideoH
     if (policy.error) throw policy.error;
     if (policy.mode !== MODES.SANDBOX) return url;
     validate();
-    const parameters = new URLSearchParams(url.hash.slice(1));
-    parameters.set(modeParameter, MODES.SANDBOX);
-    parameters.set(hostParameter, 'null');
-    url.hash = parameters.toString();
-    return url;
+    return applyEmbeddingHash(url, MODES.SANDBOX, 'null');
   }
 
-  runtime.embedding = Object.freeze({ ...policy, modes: MODES, validate, childUrl });
-})(policyScope);
+  return Object.freeze({
+    ...policy,
+    modes: MODES,
+    modeParameter,
+    hostParameter,
+    validate,
+    childUrl,
+    stripUrl,
+  });
+}
 
 /* 可独立载入 iframe 的帧协议客户端；不依赖播放器或具体渲染器。 */
 function installFrameClient(root, embedding) {
@@ -249,7 +282,7 @@ function installFrameClient(root, embedding) {
   };
 }
 
-installFrameClient(root, policyScope.V._rt.embedding);
+installFrameClient(root, createEmbeddingPolicy(root));
 
 })(globalThis);
 

@@ -34,7 +34,7 @@ unlockButton.onclick = () => audio.unlock();
 V.config.hostOrigins = ['https://learning.example'];
 ```
 
-父页面把 iframe 挂入文档、设置课程地址后建立连接。宿主已有构建工具时从 npm 子入口导入。静态网页也可以直接导入部署后的 `base/js/player-host.mjs`。
+父页面把 iframe 挂入文档、设置课程地址后建立连接。宿主已有构建工具时从 npm 子入口 `html-video-base/host` 导入；纯静态宿主应由**宿主自有可信域名**托管 `player-host.mjs`。静态课程打包（`bundle`）会排除 `player-host.mjs`，也不应从被沙箱隔离的课程目录导入控制 SDK。
 
 ```js
 import { connectPlayer } from 'html-video-base/host';
@@ -53,14 +53,14 @@ const stop = connection.subscribe((player, error) => {
 
 ### 宿主显式声明嵌入模式
 
-`connectPlayer(iframe, { mode })` 支持 `standard` 和 `sandbox`。默认保持 `standard`（不开启沙箱），兼容普通同源或跨源接入，且不按握手失败自动降级；`sandbox` 一般用于内网隔离部署场景。
+`connectPlayer(iframe, { mode, sandboxedByHeader })` 支持 `standard` 和 `sandbox`。默认保持 `standard`（不开启沙箱），兼容普通同源或跨源接入，且不按握手失败自动降级；`sandbox` 用于单域名部署下借浏览器不透明源隔离课程页面的场景。`connectPlayer` 会在发送握手前同步核对 iframe 的 `sandbox` 属性：若 `mode` 为 `standard` 但 iframe 带了不含 `allow-same-origin` 的 `sandbox` 属性，或 `mode` 为 `sandbox` 但存在 `allow-same-origin`，均立即同步抛错；`mode: 'sandbox'` 下未设 `sandbox` 属性也会拒绝建连，若沙箱由 HTTP 响应头 `Content-Security-Policy: sandbox allow-scripts` 施加，须显式传入 `sandboxedByHeader: true`。
 
 | 模式 | 浏览器环境 | 初始化校验 |
 | :--- | :--- | :--- |
-| `standard` | 页面保留真实 HTTP(S) 来源 | 校验精确来源；继续按同源或 `V.config.hostOrigins` 校验宿主 |
-| `sandbox` | 页面处于不透明来源（`origin === 'null'`） | 校验预期父子窗口、加载前声明的宿主来源和模式；若通过 URL 声明且页面配置了 `V.config.hostOrigins`，仍复核该白名单；握手后只经专用 `MessagePort` 通信 |
+| `standard` | 页面保留真实 HTTP(S) 来源 | 校验精确来源与非不透明沙箱属性；继续按同源或 `V.config.hostOrigins` 校验宿主 |
+| `sandbox` | 页面处于不透明来源（`origin === 'null'`） | 校验同步沙箱属性（或 `sandboxedByHeader`）、预期父子窗口、加载前声明的宿主来源和模式；若通过 URL 声明且页面配置了 `V.config.hostOrigins`，仍复核该白名单；握手后只经专用 `MessagePort` 通信 |
 
-使用 `playerUrl()` 在设置 iframe 地址前声明启动模式。声明须早于内容脚本和受管子画面初始化，不能在 `whenReady()` 后补设。该函数保留查询参数与已有 fragment 参数，写入 `html-video-mode`，`sandbox` 模式额外写入 `html-video-host-origin`。
+使用 `playerUrl()` 在设置 iframe 地址前声明启动模式。声明须早于内容脚本和受管子画面初始化，不能在 `whenReady()` 后补设。该函数原样保留查询参数与普通锚点（如 `#intro`）以及已有键值参数，写入 `html-video-mode`，`sandbox` 模式额外写入 `html-video-host-origin`。
 
 ```js
 import { connectPlayer, playerUrl } from 'html-video-base/host';
@@ -72,23 +72,28 @@ const connection = connectPlayer(iframe, { mode, container: playerContainer });
 const player = await connection.whenReady();
 ```
 
-普通模式可显式传 `mode: 'standard'`，也可沿用 `connectPlayer(iframe)`。启用 `sandbox` 模式时，需确保部署产物使用包含该策略声明的同版本静态底座。服务端也可在引擎脚本前注入 `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://host.example' }`，其优先级高于 URL 参数。该声明只配置通信策略，不替代 iframe `sandbox` 属性。
+普通模式可显式传 `mode: 'standard'`，也可沿用 `connectPlayer(iframe)`。启用 `sandbox` 模式时，需确保部署产物使用包含该策略声明的同版本静态底座。服务端也可在引擎脚本前注入 `globalThis.__htmlVideoHostConfig = { mode: 'sandbox', hostOrigin: 'https://host.example' }`，其优先级高于 URL 参数。该声明只配置通信策略，不替代 `iframe[sandbox]` 或 HTTP 响应头隔离。
 
 运行时要求声明与实际文档来源匹配，宿主与内容页模式必须一致；无效模式、来源错配或未授权宿主一律拒绝连接。切勿在页面已加载后直接改写 URL fragment 切换模式，应销毁旧连接并重新导航。沙箱子页面通过 `V.iframeSource` 自动透传策略，业务分镜无需逐个声明；直接访问 `contentWindow` 的旧写法需迁移至消息接口。
 
 每次导航和重连都会关闭旧端口、取消待处理调用，旧会话不会覆盖新连接。
 
-#### 沙箱模式能力边界
+#### 单域名沙箱部署约束（业务与运维必读）
 
-`sandbox="allow-scripts"`（不带 `allow-same-origin`）会受浏览器不透明源限制，接入前需与宿主及部署配置对齐：
+在单域名下启用 `sandbox="allow-scripts"`（不带 `allow-same-origin`）时，浏览器会将课程置为不透明来源（`origin === 'null'`），业务与部署侧须遵守以下约束：
+
+1. **服务端安全响应头**：单域名部署不可仅依赖前端 `<iframe sandbox>` 与 URL fragment，静态内容服务端必须下发 `Content-Security-Policy: frame-ancestors <允许的宿主>`，并按需配合 `CSP: sandbox allow-scripts` 或服务端注入 `globalThis.__htmlVideoHostConfig`，防止恶意页面直接打开或跨站嵌入课程并伪造启动参数；含受管子页面时同步配置 `frame-src` 收敛可加载子页面范围。
+2. **静态资源 CORS 边界**：不透明来源发出 ES Module（含模板可选的 `import '../base/js/gl.js'`）、`@font-face` 自定义字体和 `fetch()` 请求时均会携带 `Origin: null` 并强制走 CORS 校验。静态资源网关须对公开静态资源返回 `Access-Control-Allow-Origin: *`（严禁对带鉴权接口反射 `Origin: null`）；若网关不放开，沙箱课程不得启用 ES Module 或自定义字体。
+3. **宿主 SDK 与静态产物隔离**：宿主须通过 npm 包或宿主自有可信域名托管 `player-host.mjs`，禁止从被隔离的课程目录导入 SDK。
+4. **旧版子页退场节奏**：`V.iframeSource` 对未升级至 `frame-client.js` 的旧版 `window.postMessage` 子页回退仅保留在 `standard` 模式（首次命中会输出弃用告警），`sandbox` 模式已禁用，该兼容分支计划于 `3.0` 正式移除。
 
 | 能力 | 沙箱模式行为 | 宿主或部署要求 |
 | :--- | :--- | :--- |
-| 北向控制与 `V.iframeSource` | 正常可用 | 通过 `MessagePort` 专用通道通信 |
-| 偏好持久化与断点续播 | 静默回退不落盘 | `localStorage` 被浏览器禁用；如需记忆偏好，由宿主订阅快照保存 |
-| PPTX / 离线包下载 | 默认被拦截 | 宿主 iframe 需按需授权 `allow-downloads` |
-| `fetch` / 离线清单拉取 | 以 `Origin: null` 发出请求 | 服务端需按内网白名单放行对应静态资源跨域或部署同构代理 |
-| `?t=` 深链分享 | 自动剥离内部启动参数 | 分享链接不会带出 `html-video-mode` 与 `html-video-host-origin` |
+| 北向控制与 `V.iframeSource` | 正常可用 | 通过 `MessagePort` 专用通道通信；沙箱或外部控制模式下自动停发旧的 `video:webfull` 通配广播 |
+| 偏好持久化与断点续播 | 静默回退不落盘 | `localStorage` 被浏览器禁用；由宿主订阅 `speed`、`audio`、`subtitles`、`timeline` 快照按用户持久化，并在 `whenReady()` 后下发恢复 |
+| PPTX 与离线包下载 | 宿主代理直链文件，隐藏清单打包 | PPTX 与预打包静态 `.zip`（`<link rel="alternate" data-offline-pack type="application/zip">`）由宿主 SDK 核对同源后直接在父文档触发下载，无需放开 `allow-downloads`（跨源静态服务应附带 `Content-Disposition: attachment`）；前端拉取清单打包的 `offline` 项在沙箱下自动隐藏 |
+| ES Module、`@font-face` 与 `fetch` | 以 `Origin: null` 发出请求 | 静态资源网关须按上文对纯公开静态文件放行 `Access-Control-Allow-Origin: *` |
+| `?t=` 深链与模式链接 | 自动剥离内部启动参数 | `navigation.getDeepLink()` 与 `presentation.getModeLink()` 均会剥离 `html-video-mode` 与 `html-video-host-origin` 并保留原有普通锚点 |
 
 远端能力与本地同名。远端命令返回 Promise，可以 `await`，快照和订阅在宿主本地同步读取。全屏命令在父页面的用户点击回调内调用。音频受浏览器播放策略约束，`audio.blocked` 表示需要用户激活课程的声音。
 

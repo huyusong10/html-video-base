@@ -3,6 +3,7 @@ const protocol = 'html-video-player-v1';
 const modes = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
 const modeParameter = 'html-video-mode';
 const hostParameter = 'html-video-host-origin';
+const excludedHashKeys = new Set([modeParameter, hostParameter]);
 
 function embeddingMode(value = modes.STANDARD) {
   if (!Object.values(modes).includes(value)) throw new TypeError('Unknown player embedding mode');
@@ -19,18 +20,40 @@ function hostOrigin(scope) {
   return origin;
 }
 
+function decodeHashKey(token) {
+  const eqIndex = token.indexOf('=');
+  const rawKey = (eqIndex < 0 ? token : token.slice(0, eqIndex)).replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(rawKey);
+  } catch {
+    return rawKey;
+  }
+}
+
+function keptHashTokens(hash) {
+  const raw = (hash || '').replace(/^#/, '');
+  if (!raw) return [];
+  // 按原文逐段过滤嵌入参数，避免 #intro 等普通锚点被 URLSearchParams 改写成 #intro=。
+  return raw.split('&').filter(token => token && !excludedHashKeys.has(decodeHashKey(token)));
+}
+
+function applyEmbeddingHash(url, mode, host) {
+  const tokens = keptHashTokens(url.hash);
+  const serialized = new URLSearchParams();
+  serialized.set(modeParameter, mode);
+  if (mode === modes.SANDBOX) serialized.set(hostParameter, host);
+  url.hash = `#${[...tokens, serialized.toString()].join('&')}`;
+  return url;
+}
+
 // 在 iframe 导航前声明嵌入模式，供受管子页面在播放器就绪前读取策略。
 export function playerUrl(src, options = {}) {
   const mode = embeddingMode(options.mode);
   const scope = options.window ?? globalThis;
   const url = new URL(src, scope.location?.href);
   if (!['http:', 'https:'].includes(url.protocol)) throw new TypeError('A player HTTP(S) URL is required');
-  const parameters = new URLSearchParams(url.hash.slice(1));
-  parameters.set(modeParameter, mode);
-  if (mode === modes.SANDBOX) parameters.set(hostParameter, hostOrigin(scope));
-  else parameters.delete(hostParameter);
-  url.hash = parameters.toString();
-  return url.href;
+  const host = mode === modes.SANDBOX ? hostOrigin(scope) : null;
+  return applyEmbeddingHash(url, mode, host).href;
 }
 
 function validateDeclaredMode(iframe, mode) {
@@ -38,6 +61,29 @@ function validateDeclaredMode(iframe, mode) {
   const declaration = new URLSearchParams(source.hash.slice(1)).get(modeParameter);
   if (declaration !== null && embeddingMode(declaration) !== mode) {
     throw new TypeError('Player startup mode does not match the connection mode');
+  }
+}
+
+function iframeSandboxState(iframe) {
+  if (typeof iframe.hasAttribute !== 'function' || !iframe.hasAttribute('sandbox')) return 'none';
+  if (typeof iframe.sandbox?.contains === 'function') {
+    return iframe.sandbox.contains('allow-same-origin') ? 'same-origin' : 'opaque';
+  }
+  const tokens = String(iframe.getAttribute?.('sandbox') || '').trim().split(/\s+/);
+  return tokens.includes('allow-same-origin') ? 'same-origin' : 'opaque';
+}
+
+function validateSandboxAttribute(iframe, mode, sandboxedByHeader) {
+  const state = iframeSandboxState(iframe);
+  if (mode === modes.STANDARD && state === 'opaque') {
+    throw new TypeError('Sandboxed iframe without allow-same-origin requires mode: "sandbox"');
+  }
+  if (mode === modes.SANDBOX && state === 'same-origin') {
+    throw new TypeError('Sandbox mode requires an opaque iframe without allow-same-origin');
+  }
+  // 默认禁止对未沙箱化的 iframe 使用 targetOrigin "*" 传递端口；服务端响应头沙箱需显式传 sandboxedByHeader。
+  if (mode === modes.SANDBOX && state === 'none' && !sandboxedByHeader) {
+    throw new TypeError('Sandbox mode requires an iframe sandbox attribute (or sandboxedByHeader: true)');
   }
 }
 
@@ -136,7 +182,45 @@ function remoteScrubber(send) {
   };
 }
 
-function remoteSession(port, hello, display) {
+function resolveSafeDownloadUrl(href, allowedOrigin) {
+  const url = new URL(href);
+  if (!['http:', 'https:'].includes(url.protocol) || url.origin !== allowedOrigin) {
+    throw new DOMException('Download URL origin does not match course origin', 'SecurityError');
+  }
+  return url.href;
+}
+
+function isSafeDownloadFilename(filename) {
+  return typeof filename === 'string' && filename.length > 0 && !/[\\/]/.test(filename);
+}
+
+function triggerHostDownload(doc, item, allowedOrigin) {
+  const href = resolveSafeDownloadUrl(item.href, allowedOrigin);
+  if (!isSafeDownloadFilename(item.filename)) {
+    throw new TypeError('Host download requires a plain filename');
+  }
+  const anchor = doc.createElement('a');
+  anchor.href = href;
+  anchor.download = item.filename;
+  anchor.rel = 'noopener';
+  doc.body?.append?.(anchor);
+  anchor.click();
+  anchor.remove?.();
+}
+
+function bindSandboxDownloads(group, doc, readSnapshot, targetOrigin, isClosed) {
+  const remoteStart = group.start;
+  group.start = async id => {
+    if (isClosed()) throw new DOMException('Player disconnected', 'AbortError');
+    const item = readSnapshot()?.items?.find(entry => entry.id === id);
+    if (!item) throw new RangeError('Unavailable download: ' + id);
+    if (!item.filename) return remoteStart(id);
+    // 沙箱禁止 iframe 内直接 <a download>，由宿主在严格核对课程同源与安全文件名后代为触发。
+    triggerHostDownload(doc, item, targetOrigin);
+  };
+}
+
+function remoteSession(port, hello, display, sessionOptions = {}) {
   const player = {}, snapshots = {}, listeners = new Map(), calls = new Map();
   let sequence = 0, closed = false, childDisplay = hello.snapshots.display;
 
@@ -189,6 +273,9 @@ function remoteSession(port, hello, display) {
         return fn(...args);
       };
     }
+    if (name === 'downloads' && sessionOptions.mode === modes.SANDBOX && sessionOptions.doc) {
+      bindSandboxDownloads(group, sessionOptions.doc, () => snapshots.downloads, sessionOptions.targetOrigin, () => closed);
+    }
     player[name] = Object.freeze(group);
   }
   patch(hello.snapshots);
@@ -213,6 +300,7 @@ function remoteSession(port, hello, display) {
 export function connectPlayer(iframe, options = {}) {
   const mode = embeddingMode(options.mode);
   validateDeclaredMode(iframe, mode);
+  validateSandboxAttribute(iframe, mode, Boolean(options.sandboxedByHeader));
   const target = new URL(options.origin || iframe.src, iframe.ownerDocument.baseURI);
   if (!['https:', 'http:'].includes(target.protocol)) throw new TypeError('A player HTTP(S) origin is required');
   if (!iframe.contentWindow) throw new TypeError('Attach the player iframe before connecting');
@@ -262,7 +350,7 @@ export function connectPlayer(iframe, options = {}) {
     }
     session?.close();
     clearTimeout(timer);
-    session = remoteSession(port, message, display);
+    session = remoteSession(port, message, display, { mode, targetOrigin: target.origin, doc: iframe.ownerDocument });
     for (const waiter of waiters) waiter.resolve(session.player);
     waiters.clear();
     notify(listeners, session.player, null);
