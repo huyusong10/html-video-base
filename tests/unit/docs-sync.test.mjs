@@ -73,6 +73,10 @@ test('docs links, CLI commands, bitrate defaults and package exports stay in syn
     assert.ok(policySrc.includes(token), `embedding-policy.js missing protocol token: ${token}`);
     assert.ok(sdkSrc.includes(token), `player-host.mjs missing protocol token: ${token}`);
   }
+  assert.match(readRel('skills/html-video/references/player-host.md'), /loadingProgress/);
+  assert.match(readRel('skills/html-video/references/player-host.en.md'), /loadingProgress/);
+  assert.match(readRel('skills/html-video/references/external-sources.md'), /runSteps/);
+  assert.match(readRel('skills/html-video/references/frame-interfaces.md'), /getPerf/);
 
   for (const readmeRel of ['README.md', 'README.en.md']) {
     const md = readRel(readmeRel);

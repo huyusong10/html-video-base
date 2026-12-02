@@ -88,7 +88,7 @@ Remote commands return promises. Snapshots and subscriptions remain synchronous 
 
 | Group | Snapshot | Commands |
 |---|---|---|
-| playback | ready, available, playRequested, advancing, ended, buffering, errorCode, error, canRetry, sandbox | play, pause, replay, retry |
+| playback | ready, available, playRequested, advancing, ended, buffering, loadingProgress, loadingLabel, errorCode, error, canRetry, sandbox | play, pause, replay, retry. When managed sources report initialization progress, `loadingProgress` (0..1 or null) and `loadingLabel` expose live loading progress |
 | timeline | now, duration, scrubbing, canScrub | seek(seconds), beginScrub(seconds), previewScrub(seconds), endScrub(optionalSeconds). End the gesture on release, cancellation or focus loss |
 | chapters | items with id, index, title, start, duration and first slide page, current index, showMarks | select(idOrIndex), next, previous, search(query), openResult(hit.time). Scene indices start at zero. Slides skip chapters with a null page |
 | speed | available, rate, rates | setRate(rate) |

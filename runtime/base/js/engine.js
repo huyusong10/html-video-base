@@ -4269,8 +4269,22 @@ const V = root.V = root.V || {};
   let current = null, sequence = 0, lastTick = 0, controller = null, prepared = null;
   const sources = new Map();
   const previews = new Map();
+  const progressListeners = new Set();
   const reportedErrors = new WeakSet();
   let heldId = 0;
+
+  function aggregateProgress(list) {
+    let total = 0, count = 0, label = '';
+    for (const source of list) {
+      if (source.status?.() !== 'loading') continue;
+      const info = source.progress?.();
+      if (!info || typeof info.value !== 'number') continue;
+      total += info.value;
+      count++;
+      if (!label && info.label) label = info.label;
+    }
+    return { progress: count ? total / count : null, progressLabel: label };
+  }
 
   function abortError() { return new DOMException('Frame superseded or source removed', 'AbortError'); }
 
@@ -4454,7 +4468,20 @@ const V = root.V = root.V || {};
     readiness() {
       const list = current ? activeSources(current) : [];
       return { waiting: list.some(source => source.status && source.status() !== 'ready'),
-        failed: list.some(source => source.status?.() === 'failed') };
+        failed: list.some(source => source.status?.() === 'failed'),
+        ...aggregateProgress(list) };
+    },
+    startupProgress() {
+      return aggregateProgress([...sources.values()]);
+    },
+    onProgress(fn) {
+      progressListeners.add(fn);
+      return () => progressListeners.delete(fn);
+    },
+    notifyProgress() {
+      for (const fn of [...progressListeners]) {
+        try { fn(); } catch (error) { console.error(error); }
+      }
     },
     retryActive() {
       return Promise.all((current ? activeSources(current) : []).map(source => source.retry?.()));
@@ -4478,6 +4505,46 @@ const V = root.V = root.V || {};
   const PROTOCOL = 'html-video-source-v1';
 
   function aborted() { return new DOMException('Source operation cancelled', 'AbortError'); }
+  function nowMs() { return typeof performance?.now === 'function' ? performance.now() : Date.now(); }
+
+  function yieldToMain(signal) {
+    if (signal?.aborted) return Promise.reject(aborted());
+    let wait;
+    if (typeof globalThis.scheduler?.yield === 'function') wait = globalThis.scheduler.yield();
+    else if (typeof MessageChannel === 'function') {
+      wait = new Promise(resolve => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => { ch.port1.close(); resolve(); };
+        ch.port2.postMessage(0);
+      });
+    } else {
+      wait = new Promise(resolve => setTimeout(resolve, 0));
+    }
+    return Promise.resolve(wait).then(() => {
+      if (signal?.aborted) throw aborted();
+    });
+  }
+
+  function createWorkHelpers(signal, mode) {
+    const isRecord = mode === 'record';
+    return {
+      yield: () => (isRecord ? (signal?.aborted ? Promise.reject(aborted()) : Promise.resolve()) : yieldToMain(signal)),
+      async runSteps(items, step, opts = {}) {
+        const list = Array.from(items || []);
+        const budgetMs = Number.isFinite(opts.budgetMs) && opts.budgetMs > 0 ? opts.budgetMs : 10;
+        let sliceStart = nowMs();
+        for (let i = 0; i < list.length; i++) {
+          if (signal?.aborted) throw aborted();
+          await step(list[i], i, list);
+          if (signal?.aborted) throw aborted();
+          if (!isRecord && i < list.length - 1 && nowMs() - sliceStart >= budgetMs) {
+            await yieldToMain(signal);
+            sliceStart = nowMs();
+          }
+        }
+      },
+    };
+  }
 
   function timeout(value, fallback, name) {
     const result = value === undefined ? fallback : Number(value);
@@ -4485,8 +4552,89 @@ const V = root.V = root.V || {};
     return result;
   }
 
-  function initializeSource(definition, lifetime, waitMs) {
+  function createInitBlockingTracker(sourceId) {
+    if (V.environment.isRecord || typeof PerformanceObserver !== 'function') return { finish() {} };
+    let maxBlockingMs = 0;
+    let observer = null;
+    try {
+      observer = new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) {
+          if (entry.duration > maxBlockingMs) maxBlockingMs = entry.duration;
+        }
+      });
+      observer.observe({ type: 'longtask', buffered: false });
+    } catch {
+      observer = null;
+    }
+    return {
+      finish() {
+        try { observer?.disconnect(); } catch {}
+        observer = null;
+        // 仅在出现 300ms 以上真实主线程长任务时告警，避免异步分片或 Worker 总耗时产生误报。
+        if (maxBlockingMs >= 300) {
+          console?.warn?.(`[html-video] Frame source "${sourceId}" blocked the main thread for ${Math.round(maxBlockingMs)}ms during initialization; use context.runSteps()/context.yield() or OffscreenCanvas to avoid freezing playback controls.`);
+        }
+      },
+    };
+  }
+
+  function scheduleIdle(fn) {
+    if (!V.environment.isRecord && typeof requestIdleCallback === 'function') {
+      requestIdleCallback(fn, { timeout: 120 });
+      return;
+    }
+    setTimeout(fn, 0);
+  }
+
+  function createPreloadScheduler() {
+    const queue = [];
+    let active = null, pendingPump = false;
+
+    function requestPump() {
+      if (pendingPump || active || !queue.length) return;
+      pendingPump = true;
+      // 后台预加载延后到当前渲染与首帧让路后串行执行，防止多个 3D 子页同时初始化挤爆主线程与 GPU。
+      scheduleIdle(pump);
+    }
+
+    function pump() {
+      pendingPump = false;
+      if (active || !queue.length) return;
+      const next = queue.shift();
+      if (!next.canPreload()) { pump(); return; }
+      active = next;
+      Promise.resolve(next.start()).catch(() => {}).finally(() => {
+        if (active === next) active = null;
+        requestPump();
+      });
+    }
+
+    return {
+      enqueue(entry) {
+        if (active === entry || queue.includes(entry) || !entry.canPreload()) return;
+        queue.push(entry);
+        requestPump();
+      },
+      dequeue(entry) {
+        const index = queue.indexOf(entry);
+        if (index >= 0) queue.splice(index, 1);
+      },
+      remove(entry) {
+        const index = queue.indexOf(entry);
+        if (index >= 0) queue.splice(index, 1);
+        if (active === entry) {
+          active = null;
+          requestPump();
+        }
+      },
+    };
+  }
+
+  const preloadScheduler = createPreloadScheduler();
+
+  function initializeSource(definition, lifetime, waitMs, reportProgress) {
     let timer, cancel, expire;
+    const tracker = createInitBlockingTracker(definition.id);
     const stopped = new Promise((_, reject) => {
       cancel = () => reject(aborted());
       lifetime.signal.addEventListener('abort', cancel, { once: true });
@@ -4498,11 +4646,14 @@ const V = root.V = root.V || {};
     const work = Promise.resolve(V._rt.loading?.waitForPaint?.()).then(() => {
       if (lifetime.signal.aborted) throw aborted();
       timer = setTimeout(expire, waitMs);
-      return definition.initialize?.({ signal: lifetime.signal, mode: V.environment.mode });
+      const mode = V.environment.mode;
+      const helpers = createWorkHelpers(lifetime.signal, mode);
+      return definition.initialize?.({ signal: lifetime.signal, mode, ...helpers, reportProgress });
     });
     return Promise.race([work, stopped]).finally(() => {
       clearTimeout(timer);
       lifetime.signal.removeEventListener('abort', cancel);
+      tracker.finish();
     });
   }
 
@@ -4518,19 +4669,40 @@ const V = root.V = root.V || {};
     const readyMs = timeout(definition.readyTimeoutMs, 15000, 'readyTimeoutMs');
     let state = null, lifetime = null, initialized = null, initializedData, phase = 'idle';
     let disposed = false, visibility = null, previousVisibility = '', disposing = null;
-    let previousActive = null;
+    let previousActive = null, initProgress = null, initLabel = '';
+    const preloadEntry = { canPreload: () => !disposed && phase === 'idle', start: () => ready() };
+
+    function resetProgress() {
+      if (initProgress === null && !initLabel) return;
+      initProgress = null;
+      initLabel = '';
+      V._rt.frameRuntime.notifyProgress?.();
+    }
+
+    function updateProgress(ratio, label) {
+      if (disposed || phase !== 'loading' || typeof ratio !== 'number' || !Number.isFinite(ratio)) return;
+      initProgress = Math.max(0, Math.min(1, ratio));
+      initLabel = label == null ? '' : String(label).slice(0, 120);
+      V._rt.frameRuntime.notifyProgress?.();
+    }
 
     function ready() {
       if (disposed) return Promise.reject(aborted());
+      // 若命中显式调度或切幕提权，只将其移出等待队列，不影响正在运行的后台预热锁 active。
+      preloadScheduler.dequeue(preloadEntry);
       if (initialized) return initialized;
       lifetime = new AbortController();
       phase = 'loading';
-      initialized = initializeSource(definition, lifetime, readyMs).then(result => {
+      initProgress = null;
+      initLabel = '';
+      initialized = initializeSource(definition, lifetime, readyMs, updateProgress).then(result => {
         if (!disposed) phase = 'ready';
         initializedData = result;
+        resetProgress();
         return result;
       }, cause => {
         if (!disposed) phase = 'failed';
+        resetProgress();
         if (cause?.name === 'AbortError') throw cause;
         throw new Error(`Frame source "${definition.id}" failed during initialization: ${cause?.message ?? String(cause)}`, { cause });
       });
@@ -4567,13 +4739,16 @@ const V = root.V = root.V || {};
       const element = definition.element();
       const visible = active(frame);
       syncHostVisibility(element, visible, frame);
-      const preload = typeof definition.preload === 'function' ? definition.preload(V.environment) : definition.preload;
-      if (element?.isConnected && (visible || preload)) ready().catch(() => {});
+      if (!element?.isConnected) return;
+      if (visible) { ready().catch(() => {}); return; }
+      const preload = typeof definition.preload === 'function' ? definition.preload(V.environment, frame) : definition.preload;
+      if (preload) preloadScheduler.enqueue(preloadEntry);
     }
 
     const plugin = { id: `managed-source:${definition.id}`, onRender: info => updateHost(info.frame) };
     const unregister = V.frameSource({
       id: definition.id, element: definition.element, active, ready, retry, status: () => phase,
+      progress: () => (phase === 'loading' && initProgress !== null ? { value: initProgress, label: initLabel } : null),
       timeoutMs: definition.timeoutMs,
       prepareStartup() {
         const startup = typeof definition.startup === 'function' ? definition.startup(V.environment) : definition.startup;
@@ -4584,7 +4759,9 @@ const V = root.V = root.V || {};
       prepare(frame, context, submittedState) {
         if (context.signal.aborted) throw aborted();
         const preparationLifetime = lifetime;
-        return Promise.resolve().then(() => definition.prepare(submittedState, frame, { ...context, data: initializedData })).then(result => {
+        const frameMode = frame.isRecord ? 'record' : frame.pptMode ? 'ppt' : 'interactive';
+        const helpers = createWorkHelpers(context.signal, frameMode);
+        return Promise.resolve().then(() => definition.prepare(submittedState, frame, { ...context, mode: frameMode, ...helpers, data: initializedData })).then(result => {
           if (!disposed && !context.signal.aborted && lifetime === preparationLifetime) phase = 'ready';
           return result;
         });
@@ -4593,7 +4770,9 @@ const V = root.V = root.V || {};
         if (disposed) return;
         disposed = true;
         phase = 'disposed';
+        preloadScheduler.remove(preloadEntry);
         lifetime?.abort();
+        resetProgress();
         removePlugin(plugin);
         if (visibility) visibility.style.visibility = previousVisibility;
         return definition.dispose?.();
@@ -4715,7 +4894,7 @@ const V = root.V = root.V || {};
     };
   }
 
-  function createIframeConnection(definition, signal, reload = false) {
+  function createIframeConnection(definition, signal, reload = false, onProgress = null) {
     const frame = iframeElement(definition);
     const url = iframeUrl(definition, frame);
     const messaging = resolveIframeMessaging(definition, url);
@@ -4749,6 +4928,10 @@ const V = root.V = root.V || {};
 
     function receive(data) {
       if (data?.protocol !== PROTOCOL || data.sourceId !== definition.id || data.session !== session) return false;
+      if (data.type === 'progress' && data.requestId === 0) {
+        onProgress?.(data.progress, data.label);
+        return true;
+      }
       const entry = pending.get(data.requestId);
       if (!entry) return false;
       if (data.requestId === 0) receivedHello = true;
@@ -4800,14 +4983,14 @@ const V = root.V = root.V || {};
       if (element.style.display !== display) element.style.display = display;
     }
     return V.managedSource({ ...definition,
-      initialize({ signal }) {
+      initialize({ signal, reportProgress }) {
         const reload = Boolean(connection && !connection.connected);
         connection?.dispose();
         const nextElement = iframeElement(definition);
         if (nextElement !== element) { element = nextElement; originalDisplay = element.style.display; }
         initialized = false;
         element.style.display = originalDisplay;
-        connection = createIframeConnection(definition, signal, reload);
+        connection = createIframeConnection(definition, signal, reload, reportProgress);
         return connection.ready.then(result => { initialized = true; syncDisplay(); return result; });
       },
       onVisibilityChange(active, frame) {
@@ -6161,7 +6344,13 @@ const V = root.V = root.V || {};
     function syncBufferingText() {
       if (!ui.bufferingText) return;
       if (S.bufferingError) ui.bufferingText.textContent = uiText(rt.loading ? 'loadingFailed' : S.bufferingError);
-      else ui.bufferingText.textContent = S.buffering ? uiText(rt.loading ? 'loading' : 'buffering') : '';
+      else if (S.buffering) {
+        const base = uiText(rt.loading ? 'loading' : 'buffering');
+        if (typeof S.loadingProgress === 'number') {
+          const pct = Math.round(S.loadingProgress * 100);
+          ui.bufferingText.textContent = S.loadingLabel ? `${base} ${pct}% (${S.loadingLabel})` : `${base} ${pct}%`;
+        } else ui.bufferingText.textContent = base;
+      } else ui.bufferingText.textContent = '';
     }
 
     function scheduleUiHide(ms) {
@@ -7205,6 +7394,7 @@ const V = root.V = root.V || {};
         available: !RECORD && !V.pptMode, ready: S.playerReady, playRequested: S.playing,
         advancing: S.playing && !S.scrubbing && !S.localeLoading && !S.buffering,
         ended: S.ended, buffering: S.buffering,
+        loadingProgress: S.loadingProgress, loadingLabel: S.loadingLabel || null,
         errorCode: S.bufferingError || null, error: S.bufferingError ? uiText(S.bufferingError) : null,
         canRetry: Boolean(S.bufferingError), sandbox: sandboxState.active,
       };
@@ -7407,6 +7597,7 @@ const V = root.V = root.V || {};
     stage: null, current: null, now: 0, prevRenderNow: 0, playing: false,
     lastTs: 0, lastFrameTs: 0, ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
     buffering: false, bufferingError: '', waitingAssets: false, audioStallSince: 0,
+    loadingProgress: null, loadingLabel: '', unsubFrameProgress: null,
     showSubs: !params.has('nosubs'), playbackRate: 1, loopScene: false,
     lastSeekTarget: -1, lastSeekAt: 0, activeCueIdx: -1,
     webFull: false, savedFrameStyle: null, idleTimer: 0, osdTimer: 0,
@@ -7777,12 +7968,28 @@ const V = root.V = root.V || {};
     render(S.now);
   }
 
+  function syncLoadingProgress() {
+    if (rt.loading?.isActive?.()) {
+      const startup = rt.frameRuntime.startupProgress?.();
+      if (startup) rt.loading.setProgress?.(startup.progress, startup.progressLabel);
+    }
+    const source = rt.frameRuntime.readiness();
+    const nextProgress = source.waiting && !S.bufferingError ? (source.progress ?? null) : null;
+    const nextLabel = nextProgress !== null ? (source.progressLabel || '') : '';
+    if (S.loadingProgress === nextProgress && S.loadingLabel === nextLabel) return;
+    S.loadingProgress = nextProgress;
+    S.loadingLabel = nextLabel;
+    fn.syncBufferingText();
+    changed('playback');
+  }
+
   function syncAssetAvailability() {
     const source = rt.frameRuntime.readiness();
     const error = S.audioRt.hasError() ? 'narrationFailed' : (source.failed ? 'visualFailed' : '');
     const next = source.waiting || Boolean(error), previous = S.waitingAssets;
     S.waitingAssets = next;
     if (next || previous) setBuffering(next, error);
+    syncLoadingProgress();
     if (next && !previous) S.audioRt.pausePlayback();
     if (!next && previous && S.playing && !S.scrubbing) {
       S.audioRt.seekTracks(S.now);
@@ -8075,6 +8282,9 @@ const V = root.V = root.V || {};
     wireRuntimeInterfaces(cfg, uiCfg, rt.prefsRuntime ? rt.prefsRuntime.readSaved(uiCfg) : null);
     fn.exposePlayer();
     mountStartChrome(cfg, uiCfg);
+    if (!S.unsubFrameProgress && rt.frameRuntime.onProgress) {
+      S.unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
+    }
     if (rt.loading) { rt.loading.lock(document.getElementById('viewport')); rt.loading.lock(ui.bar); }
     V.emit('onStart', rt.playerCtl);
 

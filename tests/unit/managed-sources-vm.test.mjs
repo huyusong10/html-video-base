@@ -256,3 +256,142 @@ test('managedSource cancellation, timeouts, retries, error values and observer s
   assert.equal(messages.filter(message => message === 'onFrameError callback failed: Observer failure').length, 1);
   V.plugins.splice(V.plugins.indexOf(observer), 1);
 });
+
+test('managedSource serializes idle preload queue, prioritizes visible scene, and passes frame to preload(env, frame)', async () => {
+  const started = [], releases = {}, preloadArgs = [];
+  const context = {
+    V: { environment: { mode: 'interactive', isRecord: false, pptMode: false }, getSceneEnergy: () => 0 },
+    AbortController, DOMException, performance, setTimeout, clearTimeout, console,
+  };
+  vm.runInNewContext(core, context);
+  const V = context.V;
+  const host = { isConnected: true, style: { visibility: '' } };
+  const makeSrc = (id, targetScene) => V.managedSource({
+    id,
+    element: () => host,
+    active: frame => frame.sceneIndex === targetScene,
+    preload: (env, frame) => { preloadArgs.push([id, env.mode, frame.sceneIndex]); return frame.sceneIndex === 0; },
+    initialize() { started.push(id); return new Promise(resolve => { releases[id] = resolve; }); },
+    prepare() {},
+  });
+  const s1 = makeSrc('s1', 1);
+  const s2 = makeSrc('s2', 2);
+  const s3 = makeSrc('s3', 3);
+  [s1, s2, s3].forEach(s => s.setState({ ok: true }));
+
+  const frame0 = V._frameRuntime.begin({ start: 0 }, 0, 0, 0, 0, { isRecord: false, playing: false });
+  V.emit('onRender', { frame: frame0 });
+  assert.equal(preloadArgs.length, 3);
+  assert.deepEqual([...started], []);
+  try {
+    await delay(15);
+    assert.deepEqual([...started], ['s1']);
+
+    await s2.dispose();
+    const frame3 = V._frameRuntime.begin({ start: 2 }, 3, 2, 2, 0, { isRecord: false, playing: false });
+    V.emit('onRender', { frame: frame3 });
+    await delay(2);
+    assert.deepEqual([...started], ['s1', 's3']);
+
+    releases.s1?.();
+    releases.s3?.();
+    await Promise.all([s1.ready(), s3.ready()]);
+    assert.deepEqual([...started], ['s1', 's3']);
+  } finally {
+    await Promise.all([s1.dispose(), s2.dispose(), s3.dispose()]);
+  }
+});
+
+test('managedSource and VFrameClient support runSteps, progress reporting and slow-init blocking warnings', async () => {
+  const warns = [];
+  let observerCb = null;
+  class MockObserver {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() { observerCb = null; }
+  }
+  const env = { mode: 'interactive', isRecord: false, pptMode: false };
+  const context = {
+    V: { environment: env, getSceneEnergy: () => 0 },
+    AbortController, DOMException, MessageChannel, performance, setTimeout, clearTimeout,
+    PerformanceObserver: MockObserver,
+    console: { error() {}, warn: msg => warns.push(msg) },
+  };
+  vm.runInNewContext(core, context);
+  const V = context.V;
+  const host = { isConnected: true, style: { visibility: '' } };
+  const snapshots = [];
+  const off = V._rt.frameRuntime.onProgress(() => snapshots.push(V._rt.frameRuntime.startupProgress()));
+
+  let yieldsObserved = 0;
+  const src = V.managedSource({
+    id: 'chunked-gl',
+    element: () => host,
+    async initialize({ runSteps, reportProgress }) {
+      observerCb?.({ getEntries: () => [{ duration: 360 }] });
+      await runSteps(['mesh', 'shader', 'upload'], async (label, idx) => {
+        reportProgress((idx + 1) / 3, label);
+        await delay(2);
+        yieldsObserved++;
+      }, { budgetMs: 0.001 });
+    },
+    prepare() {},
+  });
+  await src.ready();
+  off();
+  assert.equal(yieldsObserved, 3);
+  assert.ok(snapshots.some(s => Math.abs((s.progress || 0) - 1 / 3) < 0.01 && s.progressLabel === 'mesh'));
+  assert.equal(snapshots.at(-1).progress, null);
+  assert.ok(warns.some(w => w.includes('chunked-gl') && w.includes('360ms')));
+
+  env.mode = 'record';
+  env.isRecord = true;
+  warns.length = 0;
+  const recSrc = V.managedSource({
+    id: 'record-gl',
+    element: () => host,
+    async initialize({ yield: stepYield, runSteps }) {
+      let ran = 0;
+      await stepYield();
+      await runSteps([1, 2], () => { ran++; }, { budgetMs: 0.0001 });
+      return ran;
+    },
+    prepare() {},
+  });
+  assert.equal(await recSrc.ready(), 2);
+  assert.equal(warns.length, 0);
+
+  let receive;
+  const replies = [];
+  const clientScope = {
+    parent: {},
+    AbortController, DOMException, performance, setTimeout, clearTimeout,
+    addEventListener(type, cb) { if (type === 'message') receive = cb; },
+    removeEventListener() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(PKG_ROOT, 'runtime/base/js/frame-client.js'), 'utf8'), clientScope);
+  const { MessageChannel: NodeChannel } = await import('node:worker_threads');
+  const ch = new NodeChannel();
+  ch.port1.on('message', msg => replies.push(msg));
+  const client = clientScope.VFrameClient.connect({
+    origin: 'https://parent.test',
+    async initialize({ runSteps, reportProgress }) {
+      await runSteps(['a', 'b'], async (item, idx) => {
+        reportProgress((idx + 1) / 2, item);
+        await delay(5);
+      }, { budgetMs: 0.001 });
+    },
+    prepare() {},
+  });
+  receive({
+    source: clientScope.parent, origin: 'https://parent.test', ports: [ch.port2],
+    data: { protocol: 'html-video-source-v1', sourceId: 'child', type: 'hello', session: 's1', mode: 'interactive' },
+  });
+  await new Promise(resolve => ch.port1.on('message', msg => { if (msg.type === 'ready') resolve(); }));
+  assert.ok(replies.some(m => m.type === 'progress' && m.progress === 0.5 && m.label === 'a'));
+  assert.equal(replies.at(-1).type, 'ready');
+  await client.dispose();
+  ch.port1.close();
+  ch.port2.close();
+  await Promise.all([src.dispose(), recSrc.dispose()]);
+});

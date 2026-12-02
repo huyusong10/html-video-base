@@ -127,7 +127,13 @@
     function syncBufferingText() {
       if (!ui.bufferingText) return;
       if (S.bufferingError) ui.bufferingText.textContent = uiText(rt.loading ? 'loadingFailed' : S.bufferingError);
-      else ui.bufferingText.textContent = S.buffering ? uiText(rt.loading ? 'loading' : 'buffering') : '';
+      else if (S.buffering) {
+        const base = uiText(rt.loading ? 'loading' : 'buffering');
+        if (typeof S.loadingProgress === 'number') {
+          const pct = Math.round(S.loadingProgress * 100);
+          ui.bufferingText.textContent = S.loadingLabel ? `${base} ${pct}% (${S.loadingLabel})` : `${base} ${pct}%`;
+        } else ui.bufferingText.textContent = base;
+      } else ui.bufferingText.textContent = '';
     }
 
     function scheduleUiHide(ms) {

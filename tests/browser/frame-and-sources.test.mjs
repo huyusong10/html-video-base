@@ -850,3 +850,104 @@ test('consumed input events, persistent layer frameContext, paused video metadat
     }
   });
 });
+
+test('auditSession captures LongTask warnings in interactive mode and exempts record mode', { timeout: 60000 }, async () => {
+  await withTempDir('audit-longtask-', async root => {
+    const dir = path.join(root, 'videos/heavy');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><link rel="stylesheet" href="../base/css/base.css"><body><script src="../base/js/engine.js"></script><script src="scenes.js"></script><script>V.boot()</script>');
+    fs.writeFileSync(path.join(dir, 'scenes.js'), `
+      V.config = { width: 320, height: 180, fps: 4, audioSrc: false, bgm: false, ui: { persist: false, livePause: false } };
+      function burnMainThread(ms) { const end = performance.now() + ms; while (performance.now() < end) {} }
+      let host;
+      const src = V.managedSource({
+        id: 'heavy-3d',
+        element: () => host,
+        // 通过正常浏览器定时器/初始化路径执行同步重任务（模拟 3D 同步建模与冷编译），验证 PerformanceObserver 捕获。
+        initialize() { return new Promise(resolve => setTimeout(() => { burnMainThread(260); resolve(); }, 0)); },
+        prepare() {},
+      });
+      V.scene({
+        id: 's0', title: 'Heavy', duration: 2, lines: [],
+        build(root) { host = document.createElement('div'); root.appendChild(host); },
+        update(t) { src.setState({ t }); },
+      });
+    `);
+    await withAuditSession({ projectRoot: root }, async audit => {
+      const interactive = await audit.openVideo('heavy', { mode: 'interactive', longTaskWarnMs: 180 });
+      await interactive.seek(0.5);
+      const perf = await interactive.getPerf();
+      assert.ok(perf.maxLongTaskMs >= 200, `Expected maxLongTaskMs >= 200, got ${perf.maxLongTaskMs}`);
+      assert.ok(interactive.issues.some(i => i.code === 'LONG_TASK' && i.level === 'warning' && i.durationMs >= 180));
+      await interactive.close();
+
+      const recorded = await audit.openVideo('heavy', { mode: 'record', longTaskWarnMs: 180 });
+      await recorded.seek(0.5);
+      const recPerf = await recorded.getPerf();
+      assert.ok(recPerf.maxLongTaskMs >= 200);
+      assert.equal(recorded.issues.some(i => i.code === 'LONG_TASK'), false);
+      await recorded.close();
+    });
+  });
+});
+
+test('iframeSource initialize streams step progress to loading overlay and playback snapshot', { timeout: 60000 }, async () => {
+  await withTempDir('source-progress-', async root => {
+    const dir = path.join(root, 'videos/demo');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><link rel="stylesheet" href="../base/css/base.css"><body><script src="../base/js/loading.js"></script><script src="../base/js/engine.js"></script><script src="scenes.js"></script><script>V.boot()</script>');
+    fs.writeFileSync(path.join(dir, 'child.html'), `<!doctype html><body><script src="../base/js/frame-client.js"></script><script>
+      const step = new URLSearchParams(location.search).get('label') || 'meshes';
+      VFrameClient.connect({
+        async initialize({ runSteps, reportProgress }) {
+          await runSteps([1, 2, 3], async (_item, idx) => {
+            reportProgress((idx + 1) / 3, step);
+            await new Promise(resolve => setTimeout(resolve, idx === 1 ? 140 : 20));
+          }, { budgetMs: 0.001 });
+        },
+        prepare() {},
+      });
+    </script>`);
+    fs.writeFileSync(path.join(dir, 'scenes.js'), `
+      window.__loadingTexts = [];
+      const statusObserver = new MutationObserver(() => {
+        const el = document.querySelector('#video-loading [role="status"]');
+        if (el) window.__loadingTexts.push(el.textContent);
+      });
+      statusObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+      V.config = { width: 320, height: 180, fps: 4, audioSrc: false, bgm: false, ui: { persist: false, livePause: false, controlsMode: 'external' } };
+      let bootHost, lazyHost;
+      window.bootSource = V.iframeSource({ id: 'boot-3d', src: 'child.html?label=boot-meshes', element: () => bootHost, startup: true });
+      window.lazySource = V.iframeSource({ id: 'lazy-3d', src: 'child.html?label=scene-shaders', element: () => lazyHost, active: f => f.sceneIndex === 1 });
+      V.scene({ id: 's0', title: 'S0', duration: 1, lines: [], build(root) { bootHost = document.createElement('iframe'); root.appendChild(bootHost); }, update(t) { bootSource.setState({ t }); } });
+      V.scene({ id: 's1', title: 'S1', duration: 1, lines: [], build(root) { lazyHost = document.createElement('iframe'); root.appendChild(lazyHost); }, update(t) { lazySource.setState({ t }); } });
+    `);
+    const server = await startVideoServer({ projectRoot: root });
+    try {
+      await withSharedBrowser(async browser => {
+        const page = await browser.newPage({ viewport: { width: 480, height: 320 } });
+        try {
+          await page.goto(`${server.origin}/demo/?controls=external`);
+          const progressSeen = await page.evaluate(async () => {
+            const p = await V.whenPlayerReady();
+            const snapshots = [];
+            const stop = p.playback.subscribe(st => {
+              if (st.loadingProgress !== null) snapshots.push({ progress: st.loadingProgress, label: st.loadingLabel, buffering: st.buffering });
+            });
+            V.player.chapters.select(1);
+            await new Promise(resolve => {
+              const timer = setInterval(() => { if (window.lazySource?.status === 'ready') { clearInterval(timer); resolve(); } }, 20);
+            });
+            await new Promise(resolve => setTimeout(resolve, 40));
+            stop();
+            return { loadingTexts: window.__loadingTexts, snapshots, finalPlayback: p.playback.getSnapshot() };
+          });
+          assert.ok(progressSeen.loadingTexts.some(t => /\d+%/.test(t) && t.includes('boot-meshes')));
+          assert.ok(progressSeen.snapshots.some(s => s.buffering === true && s.label === 'scene-shaders' && s.progress > 0));
+          assert.equal(progressSeen.finalPlayback.loadingProgress, null);
+          assert.equal(progressSeen.finalPlayback.loadingLabel, null);
+        } finally { await page.close(); }
+      });
+    } finally { await server.close(); }
+  });
+});

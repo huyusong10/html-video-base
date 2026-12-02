@@ -26,6 +26,7 @@
     stage: null, current: null, now: 0, prevRenderNow: 0, playing: false,
     lastTs: 0, lastFrameTs: 0, ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
     buffering: false, bufferingError: '', waitingAssets: false, audioStallSince: 0,
+    loadingProgress: null, loadingLabel: '', unsubFrameProgress: null,
     showSubs: !params.has('nosubs'), playbackRate: 1, loopScene: false,
     lastSeekTarget: -1, lastSeekAt: 0, activeCueIdx: -1,
     webFull: false, savedFrameStyle: null, idleTimer: 0, osdTimer: 0,
@@ -396,12 +397,28 @@
     render(S.now);
   }
 
+  function syncLoadingProgress() {
+    if (rt.loading?.isActive?.()) {
+      const startup = rt.frameRuntime.startupProgress?.();
+      if (startup) rt.loading.setProgress?.(startup.progress, startup.progressLabel);
+    }
+    const source = rt.frameRuntime.readiness();
+    const nextProgress = source.waiting && !S.bufferingError ? (source.progress ?? null) : null;
+    const nextLabel = nextProgress !== null ? (source.progressLabel || '') : '';
+    if (S.loadingProgress === nextProgress && S.loadingLabel === nextLabel) return;
+    S.loadingProgress = nextProgress;
+    S.loadingLabel = nextLabel;
+    fn.syncBufferingText();
+    changed('playback');
+  }
+
   function syncAssetAvailability() {
     const source = rt.frameRuntime.readiness();
     const error = S.audioRt.hasError() ? 'narrationFailed' : (source.failed ? 'visualFailed' : '');
     const next = source.waiting || Boolean(error), previous = S.waitingAssets;
     S.waitingAssets = next;
     if (next || previous) setBuffering(next, error);
+    syncLoadingProgress();
     if (next && !previous) S.audioRt.pausePlayback();
     if (!next && previous && S.playing && !S.scrubbing) {
       S.audioRt.seekTracks(S.now);
@@ -694,6 +711,9 @@
     wireRuntimeInterfaces(cfg, uiCfg, rt.prefsRuntime ? rt.prefsRuntime.readSaved(uiCfg) : null);
     fn.exposePlayer();
     mountStartChrome(cfg, uiCfg);
+    if (!S.unsubFrameProgress && rt.frameRuntime.onProgress) {
+      S.unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
+    }
     if (rt.loading) { rt.loading.lock(document.getElementById('viewport')); rt.loading.lock(ui.bar); }
     V.emit('onStart', rt.playerCtl);
 

@@ -65,6 +65,17 @@
     if (document.hasFocus()) retry.focus();
   }
 
+  function setProgress(ratio, label) {
+    if (!screen.isConnected || !retry.hidden) return;
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+      status.textContent = labels[0];
+      return;
+    }
+    const pct = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
+    const note = label ? ` (${String(label).slice(0, 60)})` : '';
+    status.textContent = `${labels[0]} ${pct}%${note}`;
+  }
+
   function finish() {
     window.removeEventListener('keydown', blockKeys, true);
     for (const element of locked.splice(0)) element.inert = false;
@@ -83,7 +94,7 @@
     });
   }
 
-  V._loading = { fail, finish, lock, waitForPaint, isActive: () => screen.isConnected };
+  V._loading = { fail, finish, lock, setProgress, waitForPaint, isActive: () => screen.isConnected };
   document.addEventListener('DOMContentLoaded', () => {
     if (typeof V.boot !== 'function' && screen.isConnected) fail();
   }, { once: true });

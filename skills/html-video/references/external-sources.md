@@ -34,9 +34,9 @@ model.setState({ camera: [20, 15, 30], progress: 0.4 });
 | `id` | 页面内唯一的画面源编号，出错时用于定位。 |
 | `element()` | 返回宿主节点。自动初始化与截帧准备要求节点已经连接到页面；可以在 getter 内同步创建占位宿主。登记画面源时不会执行此函数。 |
 | `active(frame, state)` | 可选的场景归属或显示条件。未指定时，非空状态视为活跃；平台通过宿主的 `visibility` 隐藏或恢复显示。 |
-| `preload` | 可为布尔值或 `environment => boolean`，默认关闭。宿主连接后，可以在状态尚未显示时预加载，例如 `env => !env.isRecord`。 |
-| `initialize({ signal, mode })` | 一次初始化，可返回 Promise 和渲染器数据。`mode` 为 `record`、`ppt` 或 `interactive`。返回值作为后续 `prepare` 的 `context.data`。 |
-| `prepare(state, frame, { signal, data })` | 应用当前提交状态，并在画面可截图后完成。返回 Promise 时，精确定位和导出会等待。 |
+| `preload` | 可为布尔值或 `(environment, frame) => boolean`，默认关闭。宿主连接后在空闲时机按幕串行预加载，若用户切入对应场景则立刻插队优先就绪。 |
+| `initialize({ signal, mode, yield, runSteps, reportProgress })` | 一次初始化，可返回 Promise 和渲染器数据。`mode` 为 `record`、`ppt` 或 `interactive`；`yield()` 与 `runSteps(items, fn, { budgetMs })` 用于非录制模式下按帧预算分片让出主线程并自动响应取消（录制模式下直通执行）；`reportProgress(ratio, label)` 可向加载遮罩与宿主状态快照上报 `0` 至 `1` 的准备进度。返回值作为后续 `prepare` 的 `context.data`。 |
+| `prepare(state, frame, { signal, mode, yield, runSteps, data })` | 应用当前提交状态，并在画面可截图后完成。返回 Promise 时，精确定位和导出会等待。 |
 | `readyTimeoutMs` | 初始化超时，默认 15000 毫秒。新帧不会重启这段等待。 |
 | `timeoutMs` | 单帧准备超时，默认 15000 毫秒；从初始化完成后开始计时。 |
 | `dispose()` | 可选的资源释放函数，可以返回 Promise。 |
@@ -83,12 +83,15 @@ model.setState({ camera: [20, 15, 30], progress: 0.4 });
 const client = VFrameClient.connect({
   // 默认从 document.referrer 获取父页面来源；没有 referrer 时应显式填写。
   origin: 'https://video.example.com',
-  async initialize({ signal, mode }) {
-    await model.ready({ signal });
+  async initialize({ signal, mode, runSteps, reportProgress }) {
+    await runSteps(parts, async (part, index) => {
+      await model.buildPart(part);
+      reportProgress((index + 1) / parts.length, part.name);
+    });
     model.setMode(mode);
   },
-  async prepare(state, frame, { signal, mode }) {
-    await model.renderAt(state, frame.now, { signal, mode });
+  async prepare(state, frame, { signal, mode, runSteps }) {
+    await model.renderAt(state, frame.now, { signal, mode, runSteps });
   },
   dispose() { return model.dispose(); },
 });
@@ -125,3 +128,12 @@ iframe 自行导航或刷新后，应销毁旧句柄并重新登记，避免沿�
 交互播放等待当前受管画面完成初始化，等待期间保留环境动画。初始化或画面准备失败时，播放器显示重试入口；重试会重新初始化失败的画面。iframe 内需要使用播放器快捷键时，由业务桥接器向父页面转发允许的按键，并校验来源窗口和 origin。
 
 交互播放时，iframe 初始化完成后，`V.iframeSource` 在画面不属于当前分镜时将 iframe 暂时设为 `display:none`，让浏览器暂停隐藏画面的动画回调，同时保留已加载实例。重新进入分镜时恢复显示，精确定位仍等待本帧准备完成。录制模式保留 iframe 布局，避免尺寸变化影响精确画面。自定义受管画面可用 `onVisibilityChange(visible, frame)` 接收显隐变化，回调仅在显隐变化时触发。
+
+## 重型 3D 与 WebGL 子页性能约束
+
+单域名 `sandbox` 下嵌套的 `iframe` 仍与课程页面共享主线程，主线程上的长任务会直接冻结宿主控制栏交互：
+
+- **禁止长阻塞初始化**：交互与 PPT 模式下，单次同步任务不应阻塞主线程超过 50 毫秒；若初始化期触发 300 毫秒以上主线程阻塞，引擎会自动在控制台输出告警。重型建模和资源准备应拆入 `runSteps(items, fn, { budgetMs })` 或分步 `await yield()`，让浏览器保持响应并在切幕时立即中止旧任务。
+- **合并材质与批量并行编译**：优先合并相同类型的着色器与几何体；场景装配完成后在交互模式调用一次 `await renderer.compileAsync(scene, camera)` 触发并行编译，不要在循环内对每个材质串行 `await compileAsync`。
+- **避免交互态同步 GPU 阻塞**：仅在 `mode === 'record'` 需要截帧时开启 `preserveDrawingBuffer: true` 或等待管线提交，交互浏览禁止调用 `gl.finish()`。
+- **沙箱下离屏渲染写法**：在 `<iframe sandbox="allow-scripts">`（`origin === 'null'`）环境中，`new Worker(blobUrl, { type: 'module' })` 会被浏览器拦截。需要配合 `OffscreenCanvas` 在后台线程建模与渲染时，请使用普通（Classic）`Blob` Worker，并在 Worker 内部通过 `await import(url)` 按需加载带静态资源 CORS 头的脚本模块。

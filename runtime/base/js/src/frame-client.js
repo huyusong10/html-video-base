@@ -3,6 +3,63 @@ function installFrameClient(root, embedding) {
   const PROTOCOL = 'html-video-source-v1';
 
   function aborted() { return new DOMException('Frame operation cancelled', 'AbortError'); }
+  function nowMs() { return typeof root.performance?.now === 'function' ? root.performance.now() : Date.now(); }
+
+  function yieldToMain(signal) {
+    if (signal?.aborted) return Promise.reject(aborted());
+    let wait;
+    if (typeof root.scheduler?.yield === 'function') wait = root.scheduler.yield();
+    else if (typeof root.MessageChannel === 'function') {
+      // 优先使用 MessageChannel 避开 setTimeout(0) 的 4ms 嵌套钳制，提升动画帧间利用效率。
+      wait = new Promise(resolve => {
+        const ch = new root.MessageChannel();
+        ch.port1.onmessage = () => { ch.port1.close(); resolve(); };
+        ch.port2.postMessage(0);
+      });
+    } else {
+      wait = new Promise(resolve => setTimeout(resolve, 0));
+    }
+    return Promise.resolve(wait).then(() => {
+      if (signal?.aborted) throw aborted();
+    });
+  }
+
+  function createWorkHelpers(signal, mode) {
+    const isRecord = mode === 'record';
+    return {
+      yield: () => (isRecord ? (signal?.aborted ? Promise.reject(aborted()) : Promise.resolve()) : yieldToMain(signal)),
+      async runSteps(items, step, opts = {}) {
+        const list = Array.from(items || []);
+        const budgetMs = Number.isFinite(opts.budgetMs) && opts.budgetMs > 0 ? opts.budgetMs : 10;
+        let sliceStart = nowMs();
+        for (let i = 0; i < list.length; i++) {
+          if (signal?.aborted) throw aborted();
+          await step(list[i], i, list);
+          if (signal?.aborted) throw aborted();
+          if (!isRecord && i < list.length - 1 && nowMs() - sliceStart >= budgetMs) {
+            await yieldToMain(signal);
+            sliceStart = nowMs();
+          }
+        }
+      },
+    };
+  }
+
+  function createProgressReporter(reply, isCurrent, target, initLifetime) {
+    let lastSentAt = -Infinity, lastText = '';
+    return function reportProgress(ratio, label) {
+      if (!isCurrent(target) || initLifetime.signal.aborted) return;
+      if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return;
+      const progress = Math.max(0, Math.min(1, ratio));
+      const text = label == null ? '' : String(label).slice(0, 120);
+      const ts = nowMs();
+      // 约 60ms 节流降低跨帧消息频次，首报、完成态与阶段文案变化时立即放行。
+      if (lastSentAt >= 0 && progress < 1 && text === lastText && ts - lastSentAt < 60) return;
+      lastSentAt = ts;
+      lastText = text;
+      reply(target, 0, 'progress', text ? { progress, label: text } : { progress });
+    };
+  }
 
   function parentOrigin(options) {
     if (options.origin) return options.origin;
@@ -92,9 +149,11 @@ function installFrameClient(root, embedding) {
             port.addEventListener('close', disconnected);
           }
           const initLifetime = lifetime;
+          const workHelpers = createWorkHelpers(initLifetime.signal, data.mode);
+          const reportProgress = createProgressReporter(reply, t => t === connection, connection, initLifetime);
           initialization = previousCleanup.then(() => {
             if (initLifetime.signal.aborted) throw aborted();
-            return options.initialize?.({ signal: initLifetime.signal, mode: data.mode });
+            return options.initialize?.({ signal: initLifetime.signal, mode: data.mode, ...workHelpers, reportProgress });
           });
         }
         const target = connection;
@@ -116,7 +175,9 @@ function installFrameClient(root, embedding) {
         try {
           await initialization;
           if (request.abort.signal.aborted) throw aborted();
-          await options.prepare(data.state, data.frame, { signal: request.abort.signal, mode: data.frame.isRecord ? 'record' : data.frame.pptMode ? 'ppt' : 'interactive' });
+          const frameMode = data.frame.isRecord ? 'record' : data.frame.pptMode ? 'ppt' : 'interactive';
+          const workHelpers = createWorkHelpers(request.abort.signal, frameMode);
+          await options.prepare(data.state, data.frame, { signal: request.abort.signal, mode: frameMode, ...workHelpers });
           if (request.abort.signal.aborted || target !== connection) throw aborted();
           frameId = data.frame.id;
           reply(target, data.requestId, 'complete', { frameId });

@@ -146,6 +146,7 @@
         available: !RECORD && !V.pptMode, ready: S.playerReady, playRequested: S.playing,
         advancing: S.playing && !S.scrubbing && !S.localeLoading && !S.buffering,
         ended: S.ended, buffering: S.buffering,
+        loadingProgress: S.loadingProgress, loadingLabel: S.loadingLabel || null,
         errorCode: S.bufferingError || null, error: S.bufferingError ? uiText(S.bufferingError) : null,
         canRetry: Boolean(S.bufferingError), sandbox: sandboxState.active,
       };

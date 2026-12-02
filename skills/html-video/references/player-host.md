@@ -101,7 +101,7 @@ const player = await connection.whenReady();
 
 | 能力 | 快照中的主要字段 | 操作 |
 |---|---|---|
-| `playback` | `ready, available, playRequested, advancing, ended, buffering, errorCode, error, canRetry, sandbox` | `play(), pause(), replay(), retry()`。缓冲、拖动、切语言期间可保留播放意图 |
+| `playback` | `ready, available, playRequested, advancing, ended, buffering, loadingProgress, loadingLabel, errorCode, error, canRetry, sandbox` | `play(), pause(), replay(), retry()`。缓冲、拖动、切语言期间可保留播放意图；外部受管源在初始化并上报进度时通过 `loadingProgress`（0 到 1 或 `null`）与 `loadingLabel` 同步进度 |
 | `timeline` | `now, duration, scrubbing, canScrub`，时间单位为秒 | `seek(t), beginScrub(t), previewScrub(t), endScrub(t?)`。松手、取消或失焦时结束拖动，省略时间则提交最近预览位置 |
 | `chapters` | `items, current, showMarks`。每章含 `id, index, title, start, duration, page` | `select(idOrIndex), next(), previous(), search(query), openResult(hit.time)`。幕序号从 0 开始，PPT 中 `page === null` 的幕没有可选页 |
 | `speed` | `available, rate, rates` | `setRate(rate)` |

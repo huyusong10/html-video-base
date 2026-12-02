@@ -3,8 +3,22 @@
   let current = null, sequence = 0, lastTick = 0, controller = null, prepared = null;
   const sources = new Map();
   const previews = new Map();
+  const progressListeners = new Set();
   const reportedErrors = new WeakSet();
   let heldId = 0;
+
+  function aggregateProgress(list) {
+    let total = 0, count = 0, label = '';
+    for (const source of list) {
+      if (source.status?.() !== 'loading') continue;
+      const info = source.progress?.();
+      if (!info || typeof info.value !== 'number') continue;
+      total += info.value;
+      count++;
+      if (!label && info.label) label = info.label;
+    }
+    return { progress: count ? total / count : null, progressLabel: label };
+  }
 
   function abortError() { return new DOMException('Frame superseded or source removed', 'AbortError'); }
 
@@ -188,7 +202,20 @@
     readiness() {
       const list = current ? activeSources(current) : [];
       return { waiting: list.some(source => source.status && source.status() !== 'ready'),
-        failed: list.some(source => source.status?.() === 'failed') };
+        failed: list.some(source => source.status?.() === 'failed'),
+        ...aggregateProgress(list) };
+    },
+    startupProgress() {
+      return aggregateProgress([...sources.values()]);
+    },
+    onProgress(fn) {
+      progressListeners.add(fn);
+      return () => progressListeners.delete(fn);
+    },
+    notifyProgress() {
+      for (const fn of [...progressListeners]) {
+        try { fn(); } catch (error) { console.error(error); }
+      }
     },
     retryActive() {
       return Promise.all((current ? activeSources(current) : []).map(source => source.retry?.()));

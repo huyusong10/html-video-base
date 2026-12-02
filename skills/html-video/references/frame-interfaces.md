@@ -85,13 +85,14 @@ await withAuditSession({ projectRoot: '/project/course' }, async audit => {
 
 一门课程对应一个 `projectRoot`，目录下应有 `videos/`。同一会话复用服务与浏览器，各视频使用独立页面；回调失败时也会关闭资源。
 
-- `openVideo(id, { mode, lang })`：模式可为 `record`、`interactive` 或 `ppt`。页面初始暂停，模式不可通过修改内部字段切换。
+- `openVideo(id, { mode, lang, longTaskWarnMs })`：模式可为 `record`、`interactive`、`ppt` 或 `ppt-capture`。页面初始暂停，模式不可通过修改内部字段切换。`longTaskWarnMs` 默认 200 毫秒，用于在 `interactive` 与 `ppt` 模式下捕获超过阈值的主线程长任务。
 - `openPage(pathname, options)`：打开同一服务上的门户等普通页面，等待加载和字体完成，返回 Playwright 页面；`options` 可设置视口。会话结束时统一关闭。
 - `video.metadata`：页面完成初始布局后的时间轴快照，包含时长、场景与字幕区间；换语言或重布局后应重新打开视频。
-- `video.seek(t)`：等待精确定位，返回帧快照。
+- `video.seek(t)`：等待精确定位，返回帧快照，并刷新主线程性能统计。
 - `video.capture(t, options)`：串行完成定位和 PNG 截图，返回 `{ frame, image }`；可传入截图路径等 Playwright 截图选项。
 - `video.page`：供业务发送鼠标事件、读取角色 DOM。交互截图中的环境时钟仍会推进；精确帧比较应使用 `record` 模式。
-- `video.issues`：运行错误、非可选资源的 HTTP 或网络请求错误，以及帧准备错误的快照。正常取消请求的 `ERR_ABORTED` 不计为问题。业务负责断言与最终门禁策略。
+- `video.getPerf()`：异步返回当前页面及隔离受管子帧的性能汇总 `{ maxLongTaskMs, tbtMs, longTasks }`（`tbtMs` 为超过 50 毫秒的阻塞时长总和）。
+- `video.issues`：运行错误、非可选资源的 HTTP 或网络请求错误、帧准备错误，以及交互与 PPT 模式下超过 `longTaskWarnMs` 的 `LONG_TASK` 告警快照。正常取消请求的 `ERR_ABORTED` 不计为问题。业务负责断言与最终门禁策略。
 - `video.close()`：立即关闭视频页面，取消未完成或排队中的定位与捕获；这些操作以 `AbortError` 拒绝，已保存的 PNG 保留。重复关闭返回同一个 Promise，关闭后不能再定位或捕获。可以在 `onCapture` 回调内调用；会话结束会关闭剩余页面。
 
 只需要静态服务时，可使用 `startVideoServer({ projectRoot, host, port, watch })`，从 `html-video-base/server` 导入。`host` 须为非空字符串，默认监听本机随机端口，返回 `{ origin, close }`；`await close()` 会结束连接并释放服务。
