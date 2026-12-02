@@ -7,40 +7,102 @@
   const V = globalThis.V = globalThis.V || {};
   if (V._loading) return;
 
-  const lang = document.documentElement.lang.toLowerCase();
-  let labels = ['Loading…', 'Loading failed', 'Retry'];
-  if (/^zh-(?:tw|hk|mo|hant)(?:-|$)/.test(lang)) labels = ['正在載入…', '載入失敗', '重試'];
-  else if (lang === 'zh' || lang.startsWith('zh-')) labels = ['正在加载…', '加载失败', '重试'];
+  function resolveLabels() {
+    const lang = document.documentElement.lang.toLowerCase();
+    if (/^zh-(?:tw|hk|mo|hant)(?:-|$)/.test(lang)) return ['正在載入…', '載入失敗', '重試'];
+    if (lang === 'zh' || lang.startsWith('zh-')) return ['正在加载…', '加载失败', '重试'];
+    return ['Loading…', 'Loading failed', 'Retry'];
+  }
 
-  const style = document.createElement('style');
-  style.textContent = `
-    #video-loading {
-      position: fixed; inset: 0; z-index: 1000;
-      display: grid; place-items: center; background: #0f172a; color: #f8fafc;
-      font: 500 16px/1.5 system-ui, sans-serif;
-    }
-    #video-loading > div { display: flex; align-items: center; gap: 12px; }
-    #video-loading button {
-      padding: 4px 12px; font: inherit; color: inherit; background: transparent;
-      border: 1px solid currentColor; border-radius: 6px; cursor: pointer;
-    }
-  `;
-  document.head.append(style);
+  function injectDefaultStyle() {
+    const style = document.createElement('style');
+    style.id = 'video-loading-default-style';
+    style.textContent = `
+      #video-loading {
+        --vl-bg: var(--bg, #0f172a);
+        --vl-ink: var(--ink, #f8fafc);
+        --vl-accent: var(--accent, #38bdf8);
+        --vl-track: color-mix(in srgb, currentColor 18%, transparent);
+        --vl-bar-w: min(260px, 72vw);
+        --vl-bar-h: 4px;
+        --vl-radius: 999px;
+        position: fixed; inset: 0; z-index: 1000;
+        display: grid; place-items: center; background: var(--vl-bg); color: var(--vl-ink);
+        font: 500 16px/1.5 system-ui, sans-serif;
+      }
+      #video-loading .vl-panel { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+      #video-loading .vl-row { display: flex; align-items: center; gap: 12px; }
+      #video-loading .vl-progress {
+        width: var(--vl-bar-w); height: var(--vl-bar-h); border-radius: var(--vl-radius);
+        background: var(--vl-track); overflow: hidden;
+      }
+      #video-loading .vl-progress-bar {
+        width: 100%; height: 100%; background: var(--vl-accent);
+        transform-origin: left center; transform: scaleX(var(--vl-progress-ratio, 0));
+      }
+      #video-loading[data-loading-state="failed"] .vl-progress { display: none; }
+      #video-loading button {
+        padding: 4px 12px; font: inherit; color: inherit; background: transparent;
+        border: 1px solid currentColor; border-radius: 6px; cursor: pointer;
+      }
+    `;
+    // 插入 head 最前面使默认样式保持最低覆盖顺序，开发者无需 !important 即可直接覆写。
+    document.head.prepend(style);
+  }
 
-  const screen = document.createElement('div');
-  screen.id = 'video-loading';
-  const row = document.createElement('div');
-  const status = document.createElement('span');
-  status.setAttribute('role', 'status');
-  status.textContent = labels[0];
-  const retry = document.createElement('button');
-  retry.type = 'button';
-  retry.textContent = labels[2];
-  retry.hidden = true;
-  retry.onclick = () => location.reload();
-  row.append(status, retry);
-  screen.append(row);
-  document.body.append(screen);
+  function createDefaultScreen(labels) {
+    injectDefaultStyle();
+    const screen = document.createElement('div');
+    screen.id = 'video-loading';
+    const panel = document.createElement('div');
+    panel.className = 'vl-panel';
+    const row = document.createElement('div');
+    row.className = 'vl-row';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    status.dataset.loadingStatus = '';
+    status.textContent = labels[0];
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.dataset.loadingRetry = '';
+    retry.textContent = labels[2];
+    retry.hidden = true;
+    retry.onclick = () => location.reload();
+    const bar = document.createElement('div');
+    bar.className = 'vl-progress';
+    bar.dataset.loadingBar = '';
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    const fill = document.createElement('div');
+    fill.className = 'vl-progress-bar';
+    bar.append(fill);
+    row.append(status, retry);
+    panel.append(row, bar);
+    screen.append(panel);
+    document.body.append(screen);
+    return { screen, status, retry, bar };
+  }
+
+  function resolveScreenNodes(labels) {
+    // 若页面已在 loading.js 前预置了自定义 #video-loading，则完全保留作者 DOM 与样式实现零闪烁接管。
+    const custom = document.getElementById('video-loading');
+    if (!custom) return createDefaultScreen(labels);
+    const status = custom.querySelector('[data-loading-status], [role="status"]');
+    const bar = custom.querySelector('[data-loading-bar], [role="progressbar"]');
+    const retry = custom.querySelector('[data-loading-retry], button');
+    if (status && !status.textContent) status.textContent = labels[0];
+    if (retry) {
+      retry.hidden = true;
+      if (!retry.onclick) retry.onclick = () => location.reload();
+    }
+    return { screen: custom, status, retry, bar };
+  }
+
+  const labels = resolveLabels();
+  const { screen, status, retry, bar } = resolveScreenNodes(labels);
+  screen.dataset.loadingState = 'loading';
+  screen.dataset.progressMode = 'indeterminate';
 
   const locked = [];
   function lock(element) {
@@ -54,24 +116,45 @@
     if (screen.contains(event.target)) return;
     event.stopImmediatePropagation();
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key === 'Tab' && !retry.hidden) retry.focus();
+    if (event.key === 'Tab' && retry && !retry.hidden) retry.focus();
     event.preventDefault();
   }
   window.addEventListener('keydown', blockKeys, true);
 
   function fail() {
-    status.textContent = labels[1];
-    retry.hidden = false;
-    if (document.hasFocus()) retry.focus();
+    screen.dataset.loadingState = 'failed';
+    if (status) status.textContent = labels[1];
+    if (retry) {
+      retry.hidden = false;
+      if (document.hasFocus()) retry.focus();
+    }
+  }
+
+  function applyProgressState(ratio) {
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+      screen.dataset.progressMode = 'indeterminate';
+      screen.style.removeProperty('--vl-progress');
+      screen.style.removeProperty('--vl-progress-ratio');
+      bar?.removeAttribute('aria-valuenow');
+      return null;
+    }
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const pct = Math.round(clamped * 100);
+    screen.dataset.progressMode = 'determinate';
+    screen.style.setProperty('--vl-progress', `${pct}%`);
+    screen.style.setProperty('--vl-progress-ratio', String(clamped));
+    bar?.setAttribute('aria-valuenow', String(pct));
+    return pct;
   }
 
   function setProgress(ratio, label) {
-    if (!screen.isConnected || !retry.hidden) return;
-    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) {
+    if (!screen.isConnected || screen.dataset.loadingState === 'failed') return;
+    const pct = applyProgressState(ratio);
+    if (!status) return;
+    if (pct === null) {
       status.textContent = labels[0];
       return;
     }
-    const pct = Math.round(Math.max(0, Math.min(1, ratio)) * 100);
     const note = label ? ` (${String(label).slice(0, 60)})` : '';
     status.textContent = `${labels[0]} ${pct}%${note}`;
   }

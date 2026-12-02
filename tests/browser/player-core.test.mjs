@@ -95,23 +95,18 @@ async function checkBarAutoHideAndIframeFull(page, port) {
 
   await page.mouse.move(200, 200);
   await page.evaluate(() => { document.activeElement?.blur(); window.__video.seek(window.V.scenes[1].start + 0.05); window.__video.play(); });
-  await page.waitForTimeout(640);
-  assert.equal(await page.evaluate(() => document.body.classList.contains('ui-active')), false);
+  await page.waitForFunction(() => !document.body.classList.contains('ui-active'));
   await page.mouse.move(320, 180);
-  await page.waitForTimeout(190);
-  assert.equal(await page.evaluate(() => document.body.classList.contains('ui-active')), true);
+  await page.waitForFunction(() => document.body.classList.contains('ui-active'));
   await page.evaluate(() => document.dispatchEvent(new MouseEvent('mouseleave')));
-  await page.waitForTimeout(300);
-  assert.equal(await page.evaluate(() => document.body.classList.contains('ui-active')), false);
+  await page.waitForFunction(() => !document.body.classList.contains('ui-active'));
   await page.locator('#controls [data-act="full"]').click();
-  await page.waitForTimeout(660);
-  const fullAuto = await page.evaluate(async () => {
-    const op = Number(getComputedStyle(document.getElementById('controls')).opacity);
+  await page.waitForFunction(() => Number(getComputedStyle(document.getElementById('controls')).opacity) < 0.05);
+  await page.evaluate(async () => {
     if (document.fullscreenElement) await document.exitFullscreen();
-    return op;
+    window.__video.pause();
+    window.__video.seek(0.2);
   });
-  assert.ok(fullAuto < 0.05);
-  await page.evaluate(() => { window.__video.pause(); window.__video.seek(0.2); });
 
   await page.evaluate(() => window.V.setSubLayout('mascotLeft'));
   assert.equal(await page.evaluate(() => Boolean(document.getElementById('test-sub-mascot')) && document.getElementById('subs').style.getPropertyValue('--sub-left') === '180px'), true);

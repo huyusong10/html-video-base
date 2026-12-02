@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg } from './lib/paths.mjs';
+import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg, isMainModule } from './lib/paths.mjs';
 import { launchChromium } from './lib/browser.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
 import { startEphemeralVideoServer } from './lib/http-static.mjs';
@@ -17,13 +17,12 @@ function fmtTime(s) {
   return `${m}:${rem}`;
 }
 
-function parseStoryboardArgs(rawInput) {
+export function parseStoryboardArgs(rawInput, defaultVideo = listVideoIds()[0] || 'starter') {
   const { values, positionals: pos } = parseCliFlags(rawInput, {
     lang: { type: 'string', default: '' },
     'per-cue': { type: 'boolean', default: false },
     pdf: { type: 'boolean', default: false },
   });
-  const defaultVideo = listVideoIds()[0] || 'starter';
   const firstIsHtml = pos.length === 1 && /\.html$/i.test(pos[0]);
   const videoId = firstIsHtml ? defaultVideo : (pos[0] || defaultVideo);
   const outHtml = firstIsHtml ? path.resolve(pos[0]) : path.resolve(pos[1] || path.join(ROOT, `${videoId}-storyboard.html`));
@@ -148,45 +147,49 @@ async function exportPdfCopy(browser, outHtml) {
   console.log(`✅ Storyboard PDF written: ${pdfPath}`);
 }
 
-const args = parseStoryboardArgs(process.argv.slice(2));
-const { sandbox } = loadVideoSandbox(ROOT, args.videoId, { ignoreBaked: false, requireTimings: false, lang: args.lang });
-const cfg = getSandboxCfg(sandbox.V);
-const W = cfg.width || 1920;
-const H = cfg.height || 1080;
-const scenes = sandbox.V.scenes || [];
+async function runStoryboardCli() {
+  const args = parseStoryboardArgs(process.argv.slice(2));
+  const { sandbox } = loadVideoSandbox(ROOT, args.videoId, { ignoreBaked: false, requireTimings: false, lang: args.lang });
+  const cfg = getSandboxCfg(sandbox.V);
+  const W = cfg.width || 1920;
+  const H = cfg.height || 1080;
+  const scenes = sandbox.V.scenes || [];
 
-const { srv, port } = await startEphemeralVideoServer();
-const browser = await launchChromium(ROOT, { headless: true, webgl: true });
+  const { srv, port } = await startEphemeralVideoServer();
+  const browser = await launchChromium(ROOT, { headless: true, webgl: true });
 
-try {
-  const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
-  const langQuery = args.lang ? `&lang=${encodeURIComponent(args.lang)}` : '';
-  await page.goto(`http://127.0.0.1:${port}/${encodeURIComponent(args.videoId)}/?record=1&nosubs=1${langQuery}`, { waitUntil: 'networkidle' });
-  await page.waitForFunction(() => window.__video && window.V && window.V.seekToAsync, null, { timeout: 15000 });
-  await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+  try {
+    const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
+    const langQuery = args.lang ? `&lang=${encodeURIComponent(args.lang)}` : '';
+    await page.goto(`http://127.0.0.1:${port}/${encodeURIComponent(args.videoId)}/?record=1&nosubs=1${langQuery}`, { waitUntil: 'networkidle' });
+    await page.waitForFunction(() => window.__video && window.V && window.V.seekToAsync, null, { timeout: 15000 });
+    await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
 
-  const cards = [];
-  for (let si = 0; si < scenes.length; si++) {
-    cards.push(...(await captureSceneCards(page, scenes[si], si, args.perCue)));
+    const cards = [];
+    for (let si = 0; si < scenes.length; si++) {
+      cards.push(...(await captureSceneCards(page, scenes[si], si, args.perCue)));
+    }
+    await page.close();
+
+    const totalLines = scenes.reduce((a, s) => a + (s.cues ? s.cues.length : 0), 0);
+    const html = buildStoryboardHtml({
+      title: cfg.title || args.videoId,
+      W,
+      H,
+      sceneCount: scenes.length,
+      totalLines,
+      totalDur: sandbox.V.duration || 0,
+      cards,
+    });
+
+    fs.mkdirSync(path.dirname(args.outHtml), { recursive: true });
+    fs.writeFileSync(args.outHtml, html, 'utf8');
+    console.log(`✅ Storyboard written (${cards.length} shots): ${args.outHtml}`);
+    if (args.wantPdf) await exportPdfCopy(browser, args.outHtml);
+  } finally {
+    await browser.close();
+    srv.close();
   }
-  await page.close();
-
-  const totalLines = scenes.reduce((a, s) => a + (s.cues ? s.cues.length : 0), 0);
-  const html = buildStoryboardHtml({
-    title: cfg.title || args.videoId,
-    W,
-    H,
-    sceneCount: scenes.length,
-    totalLines,
-    totalDur: sandbox.V.duration || 0,
-    cards,
-  });
-
-  fs.mkdirSync(path.dirname(args.outHtml), { recursive: true });
-  fs.writeFileSync(args.outHtml, html, 'utf8');
-  console.log(`✅ Storyboard written (${cards.length} shots): ${args.outHtml}`);
-  if (args.wantPdf) await exportPdfCopy(browser, args.outHtml);
-} finally {
-  await browser.close();
-  srv.close();
 }
+
+if (isMainModule(import.meta.url)) await runStoryboardCli();

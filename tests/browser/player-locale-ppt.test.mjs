@@ -167,7 +167,7 @@ async function checkDelayedPlaybackAndResume(root, browser, port) {
       await page.evaluate(t => { __video.seek(2.5); __video.play(); window.__lp = V.setLang(t); }, action.target);
       await req;
       await page.evaluate(a => { if (a.kind === 'pause') __video.pause(); if (a.kind === 'seek') __video.seek(a.at); }, action);
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(220);
       const during = await page.evaluate(() => ({ ...__video.getSyncState(), clipPaused: document.querySelector('video').paused }));
       release();
       const after = await page.evaluate(async () => { await window.__lp; const st = __video.getSyncState(); __video.pause(); return st; });
@@ -200,7 +200,7 @@ async function checkDelayedPlaybackAndResume(root, browser, port) {
   } finally { await page.close(); }
 }
 
-test('locale hot switch, race recovery, delayed playback, resume, PPT & sharedVoice chapters', { timeout: 150000 }, async () => {
+test('locale hot switch, race recovery, delayed playback, resume and PPT mode', { timeout: 120000 }, async () => {
   await withTempDir('locale-ppt-', async root => {
     setupBuiltDemoProject(root);
     runCliCmd(['build', 'demo', '--lang', 'en', '--bitrate', '96k'], root);
@@ -218,7 +218,11 @@ test('locale hot switch, race recovery, delayed playback, resume, PPT & sharedVo
       srv.closeAllConnections();
       await new Promise(resolve => srv.close(resolve));
     }
+  });
+});
 
+test('sharedVoice intra-scene chapters, paused invalidate and PPT chapter steps', { timeout: 60000 }, async () => {
+  await withTempDir('shared-sv-', async root => {
     // sharedVoice + intra-scene chapters + paused V.invalidate()
     const svDir = path.join(root, 'videos/shared-sv');
     fs.mkdirSync(path.join(svDir, 'locales'), { recursive: true });
@@ -237,7 +241,7 @@ V.scene({ id: 'main', keepAliveOnLocale: true, lines: [{ text: '第一句。', s
     fs.writeFileSync(path.join(svDir, 'assets/voice/timings.js'), `window.V=window.V||{};V.voice=${JSON.stringify({ src: false, spokenDigest: spokenInputDigest(zhDyn.sandbox.V), durations: [[1.6, 1.8]], words: [[[[0.05, 'First'], [0.45, 'English'], [0.95, 'spoken'], [1.3, 'sentence']], [[0.05, 'Second'], [0.5, 'English'], [0.95, 'spoken'], [1.35, 'sentence']]]], envelopes: [[Array(48).fill(40), Array(54).fill(40)]] })};`);
     stampBakedLayout('shared-sv', '', root);
 
-    await withAuditSession({ projectRoot: root }, async audit => {
+    await withSharedBrowser(browser => withAuditSession({ projectRoot: root, browser }, async audit => {
       const s = await audit.openVideo('shared-sv', { mode: 'interactive' });
       const r = await s.page.evaluate(async () => {
         const chaps = V.player.chapters.getSnapshot();
@@ -255,6 +259,6 @@ V.scene({ id: 'main', keepAliveOnLocale: true, lines: [{ text: '第一句。', s
       const ppt = await audit.openVideo('shared-sv', { mode: 'ppt' });
       assert.deepEqual(await ppt.page.evaluate(() => ({ total: V.player.getPptPages().length, cur: V.player.goToPage(2).page })), { total: 2, cur: 2 });
       await ppt.close();
-    });
+    }), { webgl: true });
   });
 });

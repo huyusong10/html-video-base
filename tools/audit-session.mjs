@@ -202,13 +202,12 @@ async function openVideo(browser, server, pages, projectRoot, id, options) {
   } catch (error) { await page.close(); pages.delete(page); throw new Error(`Cannot open video "${id}": ${error.message}; ${issues.map(issue => issue.message).join("; ")}`, { cause: error }); }
 }
 
-export async function withAuditSession({ projectRoot = ROOT, headless = true } = {}, callback) {
+export async function withAuditSession({ projectRoot = ROOT, headless = true, browser: externalBrowser = null } = {}, callback) {
   projectRoot = path.resolve(projectRoot);
   const server = await startVideoServer({ projectRoot });
   const pages = new Set();
-  let browser;
+  const browser = externalBrowser || await launchChromium(projectRoot, { headless, webgl: true });
   try {
-    browser = await launchChromium(projectRoot, { headless, webgl: true });
     return await callback({ origin: server.origin,
       async openPage(pathname = '/', options = {}) {
         const page = await browser.newPage(options);
@@ -220,6 +219,12 @@ export async function withAuditSession({ projectRoot = ROOT, headless = true } =
       },
       openVideo: (id, options = {}) => openVideo(browser, server, pages, projectRoot, id, options) });
   } finally {
-    try { await browser?.close(); } finally { await server.close(); }
+    try {
+      await Promise.allSettled([...pages].map(page => page.close()));
+      pages.clear();
+      if (!externalBrowser) await browser?.close();
+    } finally {
+      await server.close();
+    }
   }
 }

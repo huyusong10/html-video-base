@@ -103,7 +103,9 @@
     ui.bufferingText = h('span');
     ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
     ui.retry.onclick = retryPlaybackAssets;
-    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' }, ui.bufferingText, ui.retry);
+    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' },
+      ui.bufferingText, ui.retry,
+      h('span', { class: 'buf-progress', 'aria-hidden': 'true' }, h('i', { class: 'buf-progress-bar' })));
     if (rt.loading) ui.buffering.classList.add('video-loading-panel');
     sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
 

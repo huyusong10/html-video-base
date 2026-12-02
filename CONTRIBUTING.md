@@ -31,12 +31,13 @@
 
 | 命令 | 适用时机 | 覆盖内容 |
 | :--- | :--- | :--- |
-| `npm run test:unit` | 快速改逻辑与本地迭代 | VM 沙箱、配置与 BGM 一致性、缓存键、路径安全、文档同步 |
+| `npm run test:unit` | 改逻辑随手跑（亚秒级） | 纯 JS/VM 沙箱、CLI 参数、缓存键、路径安全、文档同步 |
 | `npm run test:pipeline` | 改动混音、配音、同步校验或静态打包 | `voice.py`、`mix.py`、`verify-sync.mjs`、`bundle.mjs`、`http-static.mjs`、`render-ffmpeg` |
-| `npm run test:browser` | 改动播放器运行时、控制栏、帧复用或 PPTX | Chromium 实景交互、阴影 DOM 与帧复用、iframe 宿主、`pptx.mjs`（默认并发 2） |
-| `npm run test:e2e` | 发布前或重构工具链串联入口 | 完整工作流端到端验收 |
-| `npm test` | 日常提交门禁 | `assemble --check`、`lint:cc`、`test:unit`、`test:pipeline` |
-| `npm run test:full` | 跨模块重构与发版前全量门禁 | `npm test` + `test:browser` + `test:e2e` |
+| `npm run test:browser:fast` | 改动宿主协议或播放器核心逻辑 | 宿主嵌入、沙箱、外部控制栏、核心交互（并发 3 + 进程内浏览器复用） |
+| `npm run test:browser` | 改动全部浏览器运行时与导出能力 | 全量浏览器用例（含 PPTX、帧复用、多语种、启动恢复、3D 长任务与进度条，并发 3） |
+| `npm run test:e2e` | 改动 CLI 串联入口 | 精简后的端到端工作流与特殊路径验收 |
+| `npm test` | 日常提交门禁（快速） | `assemble --check`、`lint:cc`、`test:unit`、`test:pipeline`、`test:browser:fast` |
+| `npm run test:full` | 跨模块重构与合入 `main` 全量门禁 | `assemble --check`、`lint:cc`、`test:unit`、`test:pipeline`、`test:browser`、`test:e2e` |
 
 ## 4. `.runtime/` 清洁约束
 

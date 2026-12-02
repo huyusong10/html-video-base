@@ -1,8 +1,10 @@
 // 渲染分辨率预设、编码器配置解析与并行切片调度单测
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { resolveEncoderProfile, resolveRenderScale } from '../../tools/lib/render-profile.mjs';
-import { buildRenderTasks, resolveRenderConcurrency } from '../../tools/render.mjs';
+import { buildRenderTasks, resolveRenderConcurrency, resolveRenderTarget } from '../../tools/render.mjs';
+import { parseStoryboardArgs } from '../../tools/storyboard.mjs';
 
 test('render scale presets and validation', () => {
   assert.deepEqual(resolveRenderScale({}, {}, 1920, 1080), { scale: 1, outW: 1920, outH: 1080 });
@@ -98,4 +100,22 @@ test('render worker concurrency and balanced task chunking', () => {
   assert.equal(jobs.at(-1).idx, 1);
   assert.deepEqual(buildRenderTasks(segments, 1, 1, '/temporary').jobs.map(job => job.partPath), segments.map(segment => segment.partPath));
   assert.deepEqual(buildRenderTasks([], 4, 30, '/temporary').jobs, []);
+});
+
+test('render and storyboard CLI shortcut arguments handle mixed-case extensions and Unicode spaces', () => {
+  const implicitRender = resolveRenderTarget(['导出 文件.MP4'], 'demo');
+  assert.equal(implicitRender.videoId, 'demo');
+  assert.equal(path.basename(implicitRender.outPath), '导出 文件.MP4');
+
+  const explicitRender = resolveRenderTarget(['video.MP4', 'explicit.MP4'], 'demo');
+  assert.equal(explicitRender.videoId, 'video.MP4');
+  assert.equal(path.basename(explicitRender.outPath), 'explicit.MP4');
+
+  const implicitBoard = parseStoryboardArgs(['导出 文件.HtMl'], 'demo');
+  assert.equal(implicitBoard.videoId, 'demo');
+  assert.equal(path.basename(implicitBoard.outHtml), '导出 文件.HtMl');
+
+  const explicitBoard = parseStoryboardArgs(['video.HtMl', 'explicit.HtMl'], 'demo');
+  assert.equal(explicitBoard.videoId, 'video.HtMl');
+  assert.equal(path.basename(explicitBoard.outHtml), 'explicit.HtMl');
 });

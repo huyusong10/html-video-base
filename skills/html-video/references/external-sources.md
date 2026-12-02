@@ -35,7 +35,7 @@ model.setState({ camera: [20, 15, 30], progress: 0.4 });
 | `element()` | 返回宿主节点。自动初始化与截帧准备要求节点已经连接到页面；可以在 getter 内同步创建占位宿主。登记画面源时不会执行此函数。 |
 | `active(frame, state)` | 可选的场景归属或显示条件。未指定时，非空状态视为活跃；平台通过宿主的 `visibility` 隐藏或恢复显示。 |
 | `preload` | 可为布尔值或 `(environment, frame) => boolean`，默认关闭。宿主连接后在空闲时机按幕串行预加载，若用户切入对应场景则立刻插队优先就绪。 |
-| `initialize({ signal, mode, yield, runSteps, reportProgress })` | 一次初始化，可返回 Promise 和渲染器数据。`mode` 为 `record`、`ppt` 或 `interactive`；`yield()` 与 `runSteps(items, fn, { budgetMs })` 用于非录制模式下按帧预算分片让出主线程并自动响应取消（录制模式下直通执行）；`reportProgress(ratio, label)` 可向加载遮罩与宿主状态快照上报 `0` 至 `1` 的准备进度。返回值作为后续 `prepare` 的 `context.data`。 |
+| `initialize({ signal, mode, yield, runSteps, reportProgress })` | 一次初始化，可返回 Promise 和渲染器数据。`mode` 为 `record`、`ppt` 或 `interactive`；`yield()` 与 `runSteps(items, fn, { budgetMs })` 用于非录制模式下按帧预算分片让出主线程并自动响应取消（录制模式下直通执行）；`reportProgress(ratio, label)` 可向首屏 `#video-loading` 进度条（确定态）、中途 `#buffering-status` 细进度条与宿主 `playback` 快照上报 `0` 至 `1` 的准备进度。返回值作为后续 `prepare` 的 `context.data`。 |
 | `prepare(state, frame, { signal, mode, yield, runSteps, data })` | 应用当前提交状态，并在画面可截图后完成。返回 Promise 时，精确定位和导出会等待。 |
 | `readyTimeoutMs` | 初始化超时，默认 15000 毫秒。新帧不会重启这段等待。 |
 | `timeoutMs` | 单帧准备超时，默认 15000 毫秒；从初始化完成后开始计时。 |

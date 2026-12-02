@@ -60,11 +60,12 @@
     "assemble": "node tools/assemble-engine.mjs",
     "lint:cc": "node tools/check-complexity.mjs",
     "test:unit": "node --test tests/unit/*.test.mjs",
-    "test:pipeline": "node --test --test-concurrency=2 tests/pipeline/*.test.mjs",
-    "test:browser": "node --test --test-concurrency=2 tests/browser/*.test.mjs",
+    "test:pipeline": "node --test --test-concurrency=3 tests/pipeline/*.test.mjs",
+    "test:browser:fast": "node --test --test-concurrency=3 tests/browser/host-embedding.test.mjs tests/browser/sandbox-embedding.test.mjs tests/browser/player-host.test.mjs tests/browser/player-core.test.mjs",
+    "test:browser": "node --test --test-concurrency=3 tests/browser/*.test.mjs",
     "test:e2e": "node --test tests/e2e/*.test.mjs",
-    "test": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && npm run test:unit && npm run test:pipeline",
-    "test:full": "npm test && npm run test:browser && npm run test:e2e"
+    "test": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && npm run test:unit && npm run test:pipeline && npm run test:browser:fast",
+    "test:full": "node tools/assemble-engine.mjs --check && node tools/check-complexity.mjs && npm run test:unit && npm run test:pipeline && npm run test:browser && npm run test:e2e"
   },
   "dependencies": {
     "acorn": "^8.19.0",

@@ -156,12 +156,19 @@ export function mountToolbar(root, player, status) {
   }
   listen(query, 'input', searchCourse);
   const files = node('div'), actions = node('div');
+  const loadProgress = node('progress');
+  loadProgress.max = 1;
+  loadProgress.hidden = true;
 
   function updatePlayback(st) {
     play.hidden = !st.available;
     play.textContent = text(st.playRequested ? 'pauseAction' : (st.ended ? 'replayAction' : 'playAction'));
     retry.hidden = !st.canRetry;
-    status.textContent = st.error || (st.buffering ? text('buffering') : '');
+    const hasProgress = !st.error && st.buffering && typeof st.loadingProgress === 'number';
+    loadProgress.hidden = !hasProgress;
+    if (hasProgress) loadProgress.value = st.loadingProgress;
+    const pctNote = hasProgress ? ` ${Math.round(st.loadingProgress * 100)}%${st.loadingLabel ? ` (${st.loadingLabel})` : ''}` : '';
+    status.textContent = st.error || (st.buffering ? text('buffering') + pctNote : '');
   }
   function updateChapters(st) {
     const ppt = player.presentation.getSnapshot().mode === 'ppt';

@@ -6343,10 +6343,23 @@ const V = root.V = root.V || {};
 
     function syncBufferingText() {
       if (!ui.bufferingText) return;
+      const hasProgress = !S.bufferingError && S.buffering && typeof S.loadingProgress === 'number';
+      if (ui.buffering) {
+        if (hasProgress) {
+          const pct = Math.round(S.loadingProgress * 100);
+          ui.buffering.dataset.hasProgress = '1';
+          ui.buffering.style.setProperty('--buf-progress', `${pct}%`);
+          ui.buffering.style.setProperty('--buf-progress-ratio', String(S.loadingProgress));
+        } else {
+          delete ui.buffering.dataset.hasProgress;
+          ui.buffering.style.removeProperty('--buf-progress');
+          ui.buffering.style.removeProperty('--buf-progress-ratio');
+        }
+      }
       if (S.bufferingError) ui.bufferingText.textContent = uiText(rt.loading ? 'loadingFailed' : S.bufferingError);
       else if (S.buffering) {
         const base = uiText(rt.loading ? 'loading' : 'buffering');
-        if (typeof S.loadingProgress === 'number') {
+        if (hasProgress) {
           const pct = Math.round(S.loadingProgress * 100);
           ui.bufferingText.textContent = S.loadingLabel ? `${base} ${pct}% (${S.loadingLabel})` : `${base} ${pct}%`;
         } else ui.bufferingText.textContent = base;
@@ -7674,7 +7687,9 @@ const V = root.V = root.V || {};
     ui.bufferingText = h('span');
     ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
     ui.retry.onclick = retryPlaybackAssets;
-    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' }, ui.bufferingText, ui.retry);
+    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' },
+      ui.bufferingText, ui.retry,
+      h('span', { class: 'buf-progress', 'aria-hidden': 'true' }, h('i', { class: 'buf-progress-bar' })));
     if (rt.loading) ui.buffering.classList.add('video-loading-panel');
     sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
 

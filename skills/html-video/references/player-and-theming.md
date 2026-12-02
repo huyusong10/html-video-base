@@ -8,7 +8,10 @@
 - **舞台归一化指针（`V.pointer` / `x.pointer`）**：自动把鼠标坐标逆映射到舞台逻辑坐标系，暴露 `x`、`y`、`nx`、`ny`（`-1..1`）、平滑回中值 `sx`、`sy` 与在场权重 `presence`，并在 `#stage` 注入 `--ptr-x`、`--ptr-y`、`--ptr-px`、`--ptr-py`、`--ptr-presence` CSS 变量。
 - **交互元素与微音效（`V.u.interactive` / `V.sfx`）**：用 `V.u.interactive(el, handlers, { sfx: 'click' })` 包装画布内可点元素，点击时不误触播放器暂停，并跟随主音量播放内置音效；录制态自动静默。
 - **交互驻点与终章试玩**：通过 `scene.checkpoints` 配置分支互动停顿；终章可通过 `V.tryEgg(sec, hint)`、`V.enterSandbox()` 与 `V.exitSandbox()` 跳转到任意幕试玩并返回。
-- **首帧加载态（按需引入）**：在 `index.html` 的 `<body>` 开头引入 `../base/js/loading.js`（位于外链样式和引擎脚本之前），视频仍调用 `V.boot()`。录制态自动隐藏加载遮罩；装饰素材可加 `data-video-optional` 属性避免阻塞起播。
+- **首帧加载态（按需引入与三层自定义）**：在 `index.html` 的 `<body>` 开头引入 `../base/js/loading.js`（位于外链样式和引擎脚本之前），视频仍调用 `V.boot()`。录制态自动隐藏加载遮罩；装饰素材可加 `data-video-optional` 属性避免阻塞起播。
+  - 默认结构自带 `#video-loading .vl-progress[role="progressbar"]`，且默认样式注入在 `<head>` 最前面，直接在课程 `style.css` 覆写 `--vl-*` 变量或选择器即可定制外观（无需 `!important`）。
+  - 需要零闪烁品牌定制时，可在 `<script src="../base/js/loading.js">` 之前预先放置自己的 `<div id="video-loading">`（可选标 `data-loading-status`、`data-loading-bar`、`data-loading-retry`），`loading.js` 会保留原 DOM 并只负责注入 `data-loading-state="loading | failed"`、`data-progress-mode="indeterminate | determinate"` 与 `--vl-progress` / `--vl-progress-ratio`。
+  - 播放中途若懒加载外部受管源上报了进度，`#buffering-status` 会同步设置 `data-has-progress="1"`、底部 3px 细进度条以及 `--buf-progress` / `--buf-progress-ratio`。
 
 ## 2. 跨幕层、关键帧、内嵌视频与扩展 API
 
@@ -30,6 +33,7 @@
 | 分组 | 常用变量 |
 | :--- | :--- |
 | 视口与舞台 | `--bg`、`--viewport-bg`、`--surface`、`--ink`、`--muted`、`--accent`、`--stage-shadow`、`--stage-bg-image`、`--font-sans`、`--font-smoothing`、`--gl-rendering` |
+| 首屏加载遮罩 `#video-loading` | `--vl-bg`、`--vl-ink`、`--vl-accent`、`--vl-track`、`--vl-bar-w`、`--vl-bar-h`、`--vl-radius`、`--vl-progress`（只读百分比 `45%`）、`--vl-progress-ratio`（只读比例 `0.45`） |
 | 顶栏进度 `#hud` | `--hud-left`、`--hud-right`、`--hud-top`、`--hud-h`、`--hud-track-h`、`--hud-track-radius`、`--hud-track-bg`、`--hud-bar-bg`、`--hud-tick-w`、`--hud-tick-bg` |
 | 字幕胶囊 `#subs` | `--sub-bottom`、`--sub-z`、`--sub-bg`、`--sub-fg`、`--sub-border`、`--sub-border-w`、`--sub-size`、`--sub-radius`、`--sub-padding`、`--sub-gap`、`--sub-max-w` |
 | 底栏与菜单 `#controls` | `--ctrl-h`、`--ctrl-bg`、`--ctrl-fg`、`--ctrl-font`、`--ctrl-font-size`、`--ctrl-radius`、`--ctrl-btn-w`、`--ctrl-btn-h`、`--ctrl-icon-btn-w`、`--ctrl-time-w`、`--ctrl-chap-w`、`--ctrl-track-h`、`--ctrl-track-radius`、`--ctrl-track-bg`、`--ctrl-fill-bg`、`--ctrl-mark-w`、`--ctrl-mark-h`、`--ctrl-mark-bg`、`--ctrl-thumb-w`、`--ctrl-thumb-h`、`--ctrl-thumb-radius`、`--ctrl-thumb-border`、`--ctrl-menu-bg`、`--ctrl-menu-border`、`--ctrl-menu-radius`、`--ctrl-menu-shadow` |

@@ -29,24 +29,6 @@ function assertSpecialCharacterAndCasePaths(root) {
   const outHtml = path.join(root, 'special-directory-storyboard.html');
   runCliCmd(['storyboard', id, outHtml], root);
   assert.match(fs.readFileSync(outHtml, 'utf8'), /data:image\/jpeg;base64,/);
-
-  for (const [mode, extension, flags] of [['render', 'MP4', ['--workers', '1']], ['storyboard', 'HtMl', []]]) {
-    const scRoot = path.join(root, 'output-shortcuts', mode);
-    const scId = `video.${extension}`;
-    fs.cpSync(dir, path.join(scRoot, 'videos', scId), { recursive: true });
-    for (const explicitId of [false, true]) {
-      const out = path.join(scRoot, `${explicitId ? 'explicit' : '导出 文件'}.${extension}`);
-      runCliCmd([mode, ...(explicitId ? [scId] : []), out, ...flags], scRoot);
-      assert.ok(fs.statSync(out).size > 0);
-      if (mode === 'storyboard') {
-        assert.match(fs.readFileSync(out, 'utf8'), /data:image\/jpeg;base64,/);
-      } else {
-        const d = spawnSync(resolveFfmpeg(PKG_ROOT), ['-loglevel', 'error', '-i', out, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
-        assert.equal(d.status, 0);
-        assert.equal(d.stdout.length, 320 * 180 * 3 * 2);
-      }
-    }
-  }
 }
 
 test('e2e scaffold, skill export, build/mix/audit, render cache/scaling and bundle isolation', { timeout: 360000 }, async () => {
@@ -105,17 +87,12 @@ test('e2e scaffold, skill export, build/mix/audit, render cache/scaling and bund
       assert.ok(fs.existsSync(path.join(videoDir, sub)), sub);
     }
 
-    // Render: cold, warm, CSS invalidation, --no-bgm, 2x scale, auto encoder
+    // Render: cold, warm, 2x scale, auto encoder（CSS 失效、--no-bgm 与冲突目录改名已在 pipeline/browser 层专项覆盖）
     const outMp4 = path.join(root, 'demo.mp4');
     const out1 = runCliCmd(['render', 'demo', outMp4, '--fps', '10'], root);
     assert.ok(fs.existsSync(outMp4) && out1.includes('% reused)'));
     const out2 = runCliCmd(['render', 'demo', outMp4, '--fps', '10'], root);
     assert.ok(out2.includes('2/2 scenes hit') && out2.includes('+ audio+bgm'));
-    fs.appendFileSync(path.join(videoDir, 'style.css'), '\n.s2-box { letter-spacing: 0.02em; }\n', 'utf8');
-    const outCss = runCliCmd(['render', 'demo', outMp4, '--fps', '10'], root);
-    assert.ok(outCss.includes('0/2 scenes hit'));
-    const outNoBgm = path.join(root, 'demo-nobgm.mp4');
-    assert.ok(runCliCmd(['render', 'demo', outNoBgm, '--fps', '10', '--no-bgm'], root).includes('+ audio ->'));
     const outScaled = path.join(root, 'demo-2x.mp4');
     assert.ok(runCliCmd(['render', 'demo', outScaled, '--fps', '4', '--scale', '2', '--scene', '0'], root).includes('1280x720 (640x360@2x)'));
     const probe = spawnSync(resolveFfmpeg(PKG_ROOT), ['-v', 'error', '-i', outScaled, '-vframes', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 8 * 1024 * 1024 });
@@ -125,7 +102,7 @@ test('e2e scaffold, skill export, build/mix/audit, render cache/scaling and bund
     const out5 = runCliCmd(['render', 'demo', outAuto, '--fps', '4', '--encoder', 'auto', '--scene', '0'], root);
     assert.ok(fs.existsSync(outAuto) && /\[(h264_nvenc|h264_qsv|h264_amf|libx264)\]/.test(out5));
 
-    // Bundle multi-video, single, offline-pack & collision isolation
+    // Bundle multi-video & single offline-pack
     const distDir = path.join(root, 'dist');
     runCliCmd(['bundle', 'demo', '--out', distDir], root);
     assert.ok(fs.existsSync(path.join(distDir, 'base/js/engine.js')) && fs.existsSync(path.join(distDir, 'demo/index.html')));
@@ -133,18 +110,6 @@ test('e2e scaffold, skill export, build/mix/audit, render cache/scaling and bund
     runCliCmd(['bundle', 'demo', '--single', '--offline-pack', '--out', offlineSingle], root);
     assert.ok(fs.existsSync(path.join(offlineSingle, 'offline-manifest.json')));
     assert.ok(fs.readFileSync(path.join(offlineSingle, 'index.html'), 'utf8').includes('data-offline-pack'));
-
-    fs.mkdirSync(path.join(root, 'videos/assets'), { recursive: true });
-    fs.mkdirSync(path.join(root, 'videos/themes'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'videos/assets/collide.svg'), '<svg>SHARED</svg>', 'utf8');
-    fs.writeFileSync(path.join(videoDir, 'assets/collide.svg'), '<svg>LOCAL</svg>', 'utf8');
-    fs.writeFileSync(path.join(root, 'videos/themes/collision-test.css'), '.t-col{background:url(../assets/collide.svg);mask:url(my-assets/collide.svg)}\n', 'utf8');
-    fs.appendFileSync(path.join(videoDir, 'js/s02.js'), '\nvoid "../assets/collide.svg"; void "assets/collide.svg";\n', 'utf8');
-    const colDir = path.join(root, 'dist-single-collision');
-    runCliCmd(['bundle', 'demo', '--single', '--out', colDir], root);
-    assert.equal(fs.readFileSync(path.join(colDir, 'assets/collide.svg'), 'utf8'), '<svg>LOCAL</svg>');
-    assert.equal(fs.readFileSync(path.join(colDir, 'shared-assets/collide.svg'), 'utf8'), '<svg>SHARED</svg>');
-    assert.ok(fs.readFileSync(path.join(colDir, 'themes/collision-test.css'), 'utf8').includes('../shared-assets/collide.svg'));
 
     assertSpecialCharacterAndCasePaths(root);
   });

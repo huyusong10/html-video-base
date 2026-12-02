@@ -638,7 +638,7 @@ async function checkAsyncVideoFrameReadiness(root, browser, port) {
   const serveAsset = slow.listeners('request')[0];
   slow.removeAllListeners('request');
   slow.on('request', (req, res) => {
-    const timer = setTimeout(() => serveAsset.call(slow, req, res), 3000);
+    const timer = setTimeout(() => serveAsset.call(slow, req, res), 250);
     res.once('close', () => clearTimeout(timer));
   });
   await new Promise(resolve => slow.listen(0, '127.0.0.1', resolve));
@@ -671,12 +671,12 @@ V.scene({duration:3,lines:[],build(root){const params=new URLSearchParams(locati
       const v = document.querySelector('video');
       let ready = 1;
       Object.defineProperty(v, 'readyState', { configurable: true, get: () => ready });
-      const timer = setTimeout(() => { ready = 2; v.dispatchEvent(new Event('loadeddata')); }, 250);
+      const timer = setTimeout(() => { ready = 2; v.dispatchEvent(new Event('loadeddata')); }, 120);
       const start = performance.now();
       try { await V.seekToAsync(V.scenes[1].start + 0.6); return performance.now() - start; }
       finally { clearTimeout(timer); delete v.readyState; }
     });
-    assert.ok(dataWait >= 200);
+    assert.ok(dataWait >= 80);
     for (const loop of [false, true]) {
       await page.goto(`http://127.0.0.1:${port}/${id}/?record=1${loop ? '&loop=1' : ''}`, { waitUntil: 'networkidle' });
       await page.waitForFunction(() => window.V?.seekToAsync);
@@ -723,7 +723,7 @@ async function checkSceneAndShadowImageReadiness(root, browser, port) {
       res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=3600' });
       res.end(`<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="${color}"/></svg>`);
       completed.add(req.url);
-    }, 350);
+    }, 50);
     res.once('close', () => clearTimeout(timer));
   });
   await new Promise(resolve => assets.listen(0, '127.0.0.1', resolve));
@@ -832,23 +832,33 @@ V.scene({duration:2,lines:[],build(root){
   }
 }
 
-test('consumed input events, persistent layer frameContext, paused video metadata and image/video readiness', { timeout: 120000 }, async () => {
+async function withEphemeralServer(fn) {
   await withTempDir('frame-readiness-', async root => {
     fs.mkdirSync(path.join(root, 'videos'), { recursive: true });
     const { srv, port } = await startEphemeralVideoServer({ videosDir: path.join(root, 'videos') });
     try {
-      await withSharedBrowser(async browser => {
-        await checkConsumedInputEvents(root, browser, port);
-        await checkPersistentLayerFrameContext(root, browser, port);
-        await checkPausedVideoMetadata(root, browser, port);
-        await checkAsyncVideoFrameReadiness(root, browser, port);
-        await checkSceneAndShadowImageReadiness(root, browser, port);
-      });
+      await withSharedBrowser(browser => fn(root, browser, port));
     } finally {
       srv.closeAllConnections();
       await new Promise(resolve => srv.close(resolve));
     }
   });
+}
+
+test('consumed input events, persistent layer frameContext and paused video metadata', { timeout: 60000 }, async () => {
+  await withEphemeralServer(async (root, browser, port) => {
+    await checkConsumedInputEvents(root, browser, port);
+    await checkPersistentLayerFrameContext(root, browser, port);
+    await checkPausedVideoMetadata(root, browser, port);
+  });
+});
+
+test('async video frame readiness, loop bounds and precision seek', { timeout: 60000 }, async () => {
+  await withEphemeralServer(checkAsyncVideoFrameReadiness);
+});
+
+test('scene and shadow DOM image readiness across CSS, SVG and adopted stylesheets', { timeout: 60000 }, async () => {
+  await withEphemeralServer(checkSceneAndShadowImageReadiness);
 });
 
 test('auditSession captures LongTask warnings in interactive mode and exempts record mode', { timeout: 60000 }, async () => {
@@ -909,12 +919,19 @@ test('iframeSource initialize streams step progress to loading overlay and playb
       });
     </script>`);
     fs.writeFileSync(path.join(dir, 'scenes.js'), `
-      window.__loadingTexts = [];
+      window.__loadingEvents = [];
       const statusObserver = new MutationObserver(() => {
-        const el = document.querySelector('#video-loading [role="status"]');
-        if (el) window.__loadingTexts.push(el.textContent);
+        const el = document.getElementById('video-loading');
+        const st = el?.querySelector('[data-loading-status], [role="status"]');
+        const bar = el?.querySelector('[data-loading-bar], [role="progressbar"]');
+        if (el) window.__loadingEvents.push({
+          text: st?.textContent || '',
+          mode: el.dataset.progressMode,
+          pct: el.style.getPropertyValue('--vl-progress'),
+          now: bar?.getAttribute('aria-valuenow'),
+        });
       });
-      statusObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+      statusObserver.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
       V.config = { width: 320, height: 180, fps: 4, audioSrc: false, bgm: false, ui: { persist: false, livePause: false, controlsMode: 'external' } };
       let bootHost, lazyHost;
       window.bootSource = V.iframeSource({ id: 'boot-3d', src: 'child.html?label=boot-meshes', element: () => bootHost, startup: true });
@@ -922,6 +939,10 @@ test('iframeSource initialize streams step progress to loading overlay and playb
       V.scene({ id: 's0', title: 'S0', duration: 1, lines: [], build(root) { bootHost = document.createElement('iframe'); root.appendChild(bootHost); }, update(t) { bootSource.setState({ t }); } });
       V.scene({ id: 's1', title: 'S1', duration: 1, lines: [], build(root) { lazyHost = document.createElement('iframe'); root.appendChild(lazyHost); }, update(t) { lazySource.setState({ t }); } });
     `);
+    fs.writeFileSync(path.join(dir, 'custom.html'), `<!doctype html><body>
+      <div id="video-loading"><span data-loading-status>Preparing...</span><div data-loading-bar role="progressbar"></div><button type="button" data-loading-retry>Retry</button></div>
+      <script src="../base/js/loading.js"></script><link rel="stylesheet" href="../base/css/base.css"><script src="../base/js/engine.js"></script><script src="scenes.js"></script><script>V.boot()</script>
+    </body>`);
     const server = await startVideoServer({ projectRoot: root });
     try {
       await withSharedBrowser(async browser => {
@@ -931,6 +952,12 @@ test('iframeSource initialize streams step progress to loading overlay and playb
           const progressSeen = await page.evaluate(async () => {
             const p = await V.whenPlayerReady();
             const snapshots = [];
+            const bufStates = [];
+            const bufEl = document.getElementById('buffering-status');
+            const bufObs = new MutationObserver(() => {
+              if (bufEl.dataset.hasProgress === '1') bufStates.push(bufEl.style.getPropertyValue('--buf-progress'));
+            });
+            bufObs.observe(bufEl, { attributes: true, attributeFilter: ['data-has-progress', 'style'] });
             const stop = p.playback.subscribe(st => {
               if (st.loadingProgress !== null) snapshots.push({ progress: st.loadingProgress, label: st.loadingLabel, buffering: st.buffering });
             });
@@ -940,12 +967,32 @@ test('iframeSource initialize streams step progress to loading overlay and playb
             });
             await new Promise(resolve => setTimeout(resolve, 40));
             stop();
-            return { loadingTexts: window.__loadingTexts, snapshots, finalPlayback: p.playback.getSnapshot() };
+            bufObs.disconnect();
+            return {
+              loadingEvents: window.__loadingEvents,
+              snapshots,
+              bufStates,
+              finalHasProgress: bufEl.dataset.hasProgress || null,
+              finalPlayback: p.playback.getSnapshot(),
+            };
           });
-          assert.ok(progressSeen.loadingTexts.some(t => /\d+%/.test(t) && t.includes('boot-meshes')));
+          assert.ok(progressSeen.loadingEvents.some(e => e.mode === 'determinate' && /\d+%/.test(e.pct) && e.now && e.text.includes('boot-meshes')));
           assert.ok(progressSeen.snapshots.some(s => s.buffering === true && s.label === 'scene-shaders' && s.progress > 0));
+          assert.ok(progressSeen.bufStates.some(v => /^\d+%$/.test(v)));
+          assert.equal(progressSeen.finalHasProgress, null);
           assert.equal(progressSeen.finalPlayback.loadingProgress, null);
           assert.equal(progressSeen.finalPlayback.loadingLabel, null);
+
+          await page.goto(`${server.origin}/demo/custom.html`);
+          const customResult = await page.evaluate(async () => {
+            await V.whenPlayerReady();
+            return {
+              hasDefaultStyle: Boolean(document.getElementById('video-loading-default-style')),
+              events: window.__loadingEvents,
+            };
+          });
+          assert.equal(customResult.hasDefaultStyle, false);
+          assert.ok(customResult.events.some(e => e.mode === 'determinate' && /\d+%/.test(e.pct) && e.text.includes('boot-meshes')));
         } finally { await page.close(); }
       });
     } finally { await server.close(); }

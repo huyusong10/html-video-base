@@ -126,10 +126,23 @@
 
     function syncBufferingText() {
       if (!ui.bufferingText) return;
+      const hasProgress = !S.bufferingError && S.buffering && typeof S.loadingProgress === 'number';
+      if (ui.buffering) {
+        if (hasProgress) {
+          const pct = Math.round(S.loadingProgress * 100);
+          ui.buffering.dataset.hasProgress = '1';
+          ui.buffering.style.setProperty('--buf-progress', `${pct}%`);
+          ui.buffering.style.setProperty('--buf-progress-ratio', String(S.loadingProgress));
+        } else {
+          delete ui.buffering.dataset.hasProgress;
+          ui.buffering.style.removeProperty('--buf-progress');
+          ui.buffering.style.removeProperty('--buf-progress-ratio');
+        }
+      }
       if (S.bufferingError) ui.bufferingText.textContent = uiText(rt.loading ? 'loadingFailed' : S.bufferingError);
       else if (S.buffering) {
         const base = uiText(rt.loading ? 'loading' : 'buffering');
-        if (typeof S.loadingProgress === 'number') {
+        if (hasProgress) {
           const pct = Math.round(S.loadingProgress * 100);
           ui.bufferingText.textContent = S.loadingLabel ? `${base} ${pct}% (${S.loadingLabel})` : `${base} ${pct}%`;
         } else ui.bufferingText.textContent = base;

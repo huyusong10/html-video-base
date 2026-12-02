@@ -7,8 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { PKG_ROOT, resolveFfmpeg } from '../../tools/lib/paths.mjs';
 import { withAuditSession } from '../../tools/audit-session.mjs';
 import { withTempDir, makeSilenceWav } from '../helpers/temp-dir.mjs';
+import { withSharedBrowser } from '../helpers/browser-pool.mjs';
 
-function setupReliabilityFixtures(root) {
+function setupReliabilityFixtures(root, { withMedia = false } = {}) {
   const dir = path.join(root, 'videos/demo');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><link rel="stylesheet" href="../base/css/base.css"><body><script src="../base/js/engine.js"></script><script src="video.config.js"></script><script src="scenes.js"></script><script>V.boot()</script>');
@@ -66,11 +67,13 @@ V.scene({duration:8,lines:[],build(){},update(){}});
   const media = path.join(root, 'videos/startup-media');
   fs.mkdirSync(media);
   fs.writeFileSync(path.join(media, 'asset.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="blue"/></svg>');
-  const movie = spawnSync(resolveFfmpeg(PKG_ROOT), [
-    '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:r=8:d=1',
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(media, 'asset.mp4'),
-  ], { encoding: 'utf8', timeout: 15000 });
-  assert.equal(movie.status, 0, movie.error?.message || movie.stderr);
+  if (withMedia) {
+    const movie = spawnSync(resolveFfmpeg(PKG_ROOT), [
+      '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:r=8:d=1',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', path.join(media, 'asset.mp4'),
+    ], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(movie.status, 0, movie.error?.message || movie.stderr);
+  }
   fs.writeFileSync(path.join(media, 'index.html'), `<!doctype html><html lang="zh-CN"><body>
 <script src="../base/js/loading.js"></script><link rel="stylesheet" href="../base/css/base.css">
 <script src="../base/js/engine.js"></script><script>
@@ -232,9 +235,9 @@ async function checkBufferingAndAudio(audit) {
     await aud.goto(audit.origin + '/audio/', { waitUntil: 'domcontentloaded' });
     await aud.waitForFunction(() => window.V?.player);
     await aud.evaluate(() => V.player.play());
-    await aud.waitForTimeout(850);
+    await aud.waitForFunction(() => V.player.getState().buffering && V.getFrameState().clock > 0.35);
     const pending = await aud.evaluate(() => ({ state: V.player.getState(), frame: V.getFrameState() }));
-    assert.ok(pending.state.now < 0.05 && pending.state.buffering && pending.frame.clock > 0.5);
+    assert.ok(pending.state.now < 0.05 && pending.state.buffering && pending.frame.clock > 0.25);
     relAud();
     await aud.waitForFunction(() => starts.length > 0 && !V.player.getState().buffering);
     assert.ok(await aud.evaluate(() => starts[0] < 0.25));
@@ -251,11 +254,11 @@ async function checkBufferingAndAudio(audit) {
       V.player.play();
     });
     await noFlash.waitForFunction(() => starts.length > 0 && !V.player.getState().buffering);
-    await noFlash.keyboard.press('ArrowRight'); await noFlash.waitForTimeout(250);
-    await noFlash.keyboard.press('ArrowLeft'); await noFlash.waitForTimeout(250);
+    await noFlash.keyboard.press('ArrowRight'); await noFlash.waitForTimeout(100);
+    await noFlash.keyboard.press('ArrowLeft'); await noFlash.waitForTimeout(100);
     const box = await noFlash.locator('.track').boundingBox();
     await noFlash.mouse.click(box.x + box.width * 0.45, box.y + box.height / 2);
-    await noFlash.waitForTimeout(250);
+    await noFlash.waitForTimeout(100);
     const res = await noFlash.evaluate(() => ({ flashes: window.bufferingFlashes, seekingEvents: window.audioSeekingEvents, state: V.player.getState() }));
     assert.ok(res.seekingEvents >= 3 && res.flashes === 0 && !res.state.buffering);
   } finally { await noFlash.close(); }
@@ -268,7 +271,7 @@ async function checkBufferingAndAudio(audit) {
   await failPage.evaluate(() => V.player.play());
   await failPage.waitForFunction(() => V.player.getState().error);
   const frozen = await failPage.evaluate(() => V.player.getState().now);
-  await failPage.waitForTimeout(250);
+  await failPage.waitForTimeout(120);
   assert.equal(await failPage.evaluate(() => V.player.getState().now), frozen);
   failWav = false;
   await failPage.locator('#buffering-status button').click();
@@ -283,7 +286,7 @@ async function checkBufferingAndAudio(audit) {
   const sbox = await scrub.locator('.track').boundingBox();
   await scrub.mouse.move(sbox.x + sbox.width / 4, sbox.y + sbox.height / 2);
   await scrub.mouse.down();
-  await scrub.waitForTimeout(300);
+  await scrub.waitForTimeout(150);
   const held = await scrub.evaluate(() => ({ now: V.player.getState().now, audio: testAudio.currentTime, paused: testAudio.paused }));
   assert.equal(held.paused, true);
   assert.ok(Math.abs(held.audio - held.now) < .05);
@@ -346,31 +349,34 @@ async function checkControlsUiAndAutoHide(audit, dir) {
     assert.equal(await subsPage.evaluate(() => V.getFrameState().subsEnabled), false);
   } finally { await subsPage.close(); }
 
-  const styleVideo = await audit.openVideo('demo', { mode: 'interactive' });
-  const sw = await styleVideo.page.evaluate(() => {
-    const node = document.createElement('div'); document.body.append(node);
-    V.u.set(node, { x: 1, o: 1 });
-    const observer = new MutationObserver(() => {}); observer.observe(node, { attributes: true });
-    for (let i = 0; i < 10; i++) V.u.set(node, { x: 1, o: 1 });
-    const unchanged = observer.takeRecords().length;
-    node.style.transform = 'translateX(20px)';
-    V.u.set(node, { x: 1, o: 1 });
-    observer.disconnect(); node.remove();
-    return { unchanged, transform: node.style.transform };
-  });
-  assert.equal(sw.unchanged, 0);
-  assert.match(sw.transform, /translate\(1px/);
-  await styleVideo.page.locator('[data-act=play]').click();
-  await styleVideo.page.mouse.move(0, 0);
-  await styleVideo.page.waitForTimeout(1850);
-  assert.equal(await styleVideo.page.locator('#controls').evaluate(el => getComputedStyle(el).opacity), '0');
-  await styleVideo.page.keyboard.press('Tab');
-  await styleVideo.page.waitForTimeout(1850);
-  assert.equal(await styleVideo.page.locator('#controls').evaluate(el => getComputedStyle(el).opacity), '1');
-  await styleVideo.close();
+  const stylePage = await audit.openPage('/blank.html');
+  await stylePage.route('**/demo/video.config.js', route => route.fulfill({ contentType: 'application/javascript', body: fixture.replace('persist:false', 'persist:false,idleHideDelay:200') }));
+  try {
+    await stylePage.goto(audit.origin + '/demo/');
+    await stylePage.waitForFunction(() => window.V?.player);
+    const sw = await stylePage.evaluate(() => {
+      const node = document.createElement('div'); document.body.append(node);
+      V.u.set(node, { x: 1, o: 1 });
+      const observer = new MutationObserver(() => {}); observer.observe(node, { attributes: true });
+      for (let i = 0; i < 10; i++) V.u.set(node, { x: 1, o: 1 });
+      const unchanged = observer.takeRecords().length;
+      node.style.transform = 'translateX(20px)';
+      V.u.set(node, { x: 1, o: 1 });
+      observer.disconnect(); node.remove();
+      return { unchanged, transform: node.style.transform };
+    });
+    assert.equal(sw.unchanged, 0);
+    assert.match(sw.transform, /translate\(1px/);
+    await stylePage.locator('[data-act=play]').click();
+    await stylePage.mouse.move(0, 0);
+    await stylePage.waitForFunction(() => getComputedStyle(document.getElementById('controls')).opacity === '0', null, { timeout: 3000 });
+    await stylePage.keyboard.press('Tab');
+    await stylePage.waitForTimeout(320);
+    assert.equal(await stylePage.locator('#controls').evaluate(el => getComputedStyle(el).opacity), '1');
+  } finally { await stylePage.close(); }
 
   const autoPage = await audit.openPage('/blank.html', { viewport: { width: 960, height: 540 } });
-  await autoPage.route('**/demo/video.config.js', route => route.fulfill({ contentType: 'application/javascript', body: fixture.replace('persist:false', 'persist:false,idleHideDelay:450,leaveHideDelay:50') }));
+  await autoPage.route('**/demo/video.config.js', route => route.fulfill({ contentType: 'application/javascript', body: fixture.replace('persist:false', 'persist:false,idleHideDelay:180,leaveHideDelay:40') }));
   const waitBar = shown => autoPage.waitForFunction(v => {
     const o = Number(getComputedStyle(document.getElementById('controls')).opacity);
     return v ? o >= 0.95 : o <= 0.05;
@@ -442,16 +448,30 @@ async function checkSeekSnapshotsAndNavigationApi(audit) {
   await record.close();
 }
 
-test('player startup recovery, audio buffering, controls UI, auto-hide and seek cancellation', { timeout: 150000 }, async () => {
-  await withTempDir('player-reliability-', async root => {
-    const dir = setupReliabilityFixtures(root);
-    await withAuditSession({ projectRoot: root }, async audit => {
+test('player optional loading overlay and startup media recovery', { timeout: 90000 }, async () => {
+  await withTempDir('player-rel-startup-', async root => {
+    setupReliabilityFixtures(root, { withMedia: true });
+    await withSharedBrowser(browser => withAuditSession({ projectRoot: root, browser }, async audit => {
       await checkOptionalLoading(audit);
       await checkStartupAssetsAndRetry(audit);
       for (const mode of ['image', 'svg', 'css', 'clip', 'video']) await checkStartupMedia(audit, mode);
-      await checkBufferingAndAudio(audit);
+    }), { webgl: true });
+  });
+});
+
+test('player audio buffering, no-flash seek, error retry and scrub pause', { timeout: 60000 }, async () => {
+  await withTempDir('player-rel-audio-', async root => {
+    setupReliabilityFixtures(root);
+    await withSharedBrowser(browser => withAuditSession({ projectRoot: root, browser }, checkBufferingAndAudio), { webgl: true });
+  });
+});
+
+test('player keyboard accessibility, subtitle persistence, auto-hide and seek snapshots', { timeout: 60000 }, async () => {
+  await withTempDir('player-rel-ui-', async root => {
+    const dir = setupReliabilityFixtures(root);
+    await withSharedBrowser(browser => withAuditSession({ projectRoot: root, browser }, async audit => {
       await checkControlsUiAndAutoHide(audit, dir);
       await checkSeekSnapshotsAndNavigationApi(audit);
-    });
+    }), { webgl: true });
   });
 });

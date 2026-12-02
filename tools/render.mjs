@@ -911,10 +911,17 @@ async function stitchSegmentsAndAudio(spec) {
   }
 }
 
-function resolveTargetVideoId(pos) {
+export function resolveTargetVideoId(pos, defaultVideo = listVideoIds()[0] || 'starter') {
   const firstIsMp4 = pos.length === 1 && /\.mp4$/i.test(pos[0]);
-  const defaultVideo = listVideoIds()[0] || 'starter';
   return firstIsMp4 ? defaultVideo : (pos[0] || defaultVideo);
+}
+
+export function resolveRenderTarget(rawArgv, defaultVideo = listVideoIds()[0] || 'starter', baseDir = ROOT) {
+  const { opts, pos } = parseRenderArgs(rawArgv);
+  const firstIsMp4 = pos.length === 1 && /\.mp4$/i.test(pos[0]);
+  const videoId = resolveTargetVideoId(pos, defaultVideo);
+  const outPath = firstIsMp4 ? path.resolve(baseDir, pos[0]) : path.resolve(baseDir, pos[1] || `${videoId}.mp4`);
+  return { opts, pos, videoId, outPath };
 }
 
 export function resolveRenderConcurrency(totalFrames, opts, cpuCount = os.availableParallelism?.() || os.cpus().length) {

@@ -1068,6 +1068,27 @@ body.is-buffering #buffering-status {
   align-items:center;
   gap:12px;
   max-width:calc(100% - 32px);
+  overflow:hidden;
+}
+#buffering-status .buf-progress {
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:3px;
+  background:color-mix(in srgb, currentColor 14%, transparent);
+  display:none;
+}
+#buffering-status[data-has-progress="1"] .buf-progress {
+  display:block;
+}
+#buffering-status .buf-progress-bar {
+  display:block;
+  width:100%;
+  height:100%;
+  background:var(--accent);
+  transform-origin:left center;
+  transform:scaleX(var(--buf-progress-ratio, 0));
 }
 body.is-buffering-center #buffering-status.video-loading-panel {
   top:50%;
