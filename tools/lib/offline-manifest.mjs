@@ -7,6 +7,7 @@ export const OFFLINE_MANIFEST_MIME = 'application/vnd.html-video.offline-manifes
 
 const DEFAULT_EXCLUDE_NAMES = new Set([
   OFFLINE_MANIFEST_FILE,
+  'html-video-package.json',
   '_headers',
   '_redirects',
   '.DS_Store',

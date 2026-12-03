@@ -18,6 +18,9 @@ import {
 } from './lib/paths.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
 
+export const PACKAGE_METADATA_FILE = 'html-video-package.json';
+export const RUNTIME_METADATA_FILE = 'runtime-meta.json';
+
 export {
   OFFLINE_MANIFEST_FILE,
   OFFLINE_MANIFEST_MIME,
@@ -27,6 +30,43 @@ export {
   injectOfflineUnzipGuard,
 };
 
+function readBasePackageVersion() {
+  return JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8')).version;
+}
+
+function listCustomBaseOverrides(videosDir) {
+  const customDir = path.join(videosDir, 'base');
+  if (!fs.existsSync(customDir)) return [];
+  return [...collectRelFiles(customDir)].sort();
+}
+
+function writePackageMetadata(outDir, meta) {
+  const payload = {
+    schemaVersion: 1,
+    layout: meta.layout,
+    basePath: 'base/',
+    engineVersion: meta.engineVersion,
+    protocol: 'html-video-player-v1',
+    protocolVersion: 1,
+    runtimeIncluded: meta.runtimeIncluded,
+    customBaseOverrides: meta.customBaseOverrides,
+    includesThree: meta.includesThree,
+    videos: meta.videos,
+  };
+  fs.writeFileSync(path.join(outDir, PACKAGE_METADATA_FILE), JSON.stringify(payload, null, 2) + '\n', 'utf8');
+}
+
+function validateBundleFlags(flags) {
+  const { outDir, single, offlinePack, includeThree, noRuntime, runtimeOnly, noThree } = flags;
+  if (runtimeOnly && (noRuntime || offlinePack || single)) {
+    throw new Error('Cannot combine --runtime-only with --no-runtime, --offline-pack, or --single');
+  }
+  if (!includeThree && noThree && !runtimeOnly) {
+    throw new Error('--no-three is only valid together with --runtime-only');
+  }
+  return { outDir, single, offlinePack, includeThree, noRuntime, runtimeOnly, noThree };
+}
+
 function parseBundleArgs(rawArgv) {
   const { values, positionals } = parseCliFlags(rawArgv, {
     out: { type: 'string' },
@@ -34,14 +74,24 @@ function parseBundleArgs(rawArgv) {
     all: { type: 'boolean' },
     'offline-pack': { type: 'boolean' },
     'include-three': { type: 'boolean' },
+    'no-runtime': { type: 'boolean' },
+    'runtime-only': { type: 'boolean' },
+    'no-three': { type: 'boolean' },
   });
-  const outDir = values.out ? path.resolve(values.out) : '';
-  const single = Boolean(values.single);
-  const offlinePack = Boolean(values['offline-pack']);
-  const includeThree = Boolean(values['include-three']);
-  const targets = positionals.length ? positionals : listVideoIds();
-  const resolvedOut = outDir || (single && targets[0] ? path.join(ROOT, 'dist', targets[0]) : path.join(ROOT, 'dist'));
-  return { targets, outDir: resolvedOut, single, offlinePack, includeThree };
+  const flags = validateBundleFlags({
+    outDir: values.out ? path.resolve(values.out) : '',
+    single: Boolean(values.single),
+    offlinePack: Boolean(values['offline-pack']),
+    includeThree: Boolean(values['include-three']),
+    noRuntime: Boolean(values['no-runtime']),
+    runtimeOnly: Boolean(values['runtime-only']),
+    noThree: Boolean(values['no-three']),
+  });
+  const targets = flags.runtimeOnly ? [] : (positionals.length ? positionals : listVideoIds());
+  const defaultOut = flags.runtimeOnly
+    ? path.join(ROOT, 'dist', 'runtime')
+    : (flags.single && targets[0] ? path.join(ROOT, 'dist', targets[0]) : path.join(ROOT, 'dist'));
+  return { ...flags, targets, outDir: flags.outDir || defaultOut };
 }
 
 function copyIfExists(src, dst) {
@@ -288,15 +338,22 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
   const videosDir = path.join(projectRoot, 'videos');
   const srcVideo = resolveVideoSource(videoId, videosDir);
   const targetOut = outDir || path.join(projectRoot, 'dist', videoId);
+  const includeRuntime = options.includeRuntime !== false;
+  if (!includeRuntime && options.offlinePack) {
+    throw new Error('Cannot combine --offline-pack with --no-runtime: offline packs must include runtime assets');
+  }
   const versioned = readVersionedAssets(srcVideo);
   const includeThree = needsBuiltinThree(
     [srcVideo, path.join(videosDir, 'themes'), path.join(videosDir, 'assets')],
     options.includeThree
   );
+  const customBaseOverrides = includeRuntime ? listCustomBaseOverrides(videosDir) : [];
   withBundleOutput(targetOut, staging => {
     const sharedAssetsDir = path.join(videosDir, 'assets');
-    copyRuntimeBase(RUNTIME_BASE_DIR, path.join(staging, 'base'), { includeThree });
-    copyIfExists(path.join(videosDir, 'base'), path.join(staging, 'base'));
+    if (includeRuntime) {
+      copyRuntimeBase(RUNTIME_BASE_DIR, path.join(staging, 'base'), { includeThree });
+      copyIfExists(path.join(videosDir, 'base'), path.join(staging, 'base'));
+    }
     copyIfExists(sharedAssetsDir, path.join(staging, 'assets'));
     copyIfExists(path.join(videosDir, 'themes'), path.join(staging, 'themes'));
     const collisions = isolateCollidingSharedAssets(sharedAssetsDir, path.join(srcVideo, 'assets'), staging);
@@ -305,6 +362,14 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
     rewriteBundledRefs(srcVideo, staging, collisions, versioned);
     addPptxDownloadMetadata(staging);
     writeVersionedCacheHeaders(staging, versionBundleAssets(staging, versioned));
+    writePackageMetadata(staging, {
+      layout: 'single',
+      engineVersion: readBasePackageVersion(),
+      runtimeIncluded: includeRuntime,
+      customBaseOverrides,
+      includesThree: includeThree,
+      videos: [videoId],
+    });
     if (options.offlinePack) {
       injectOfflineManifestLink(path.join(staging, 'index.html'), './offline-manifest.json');
       injectOfflineUnzipGuard(path.join(staging, 'index.html'), { checkGlobal: 'V' });
@@ -319,9 +384,11 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
   return targetOut;
 }
 
-function buildStaticSite(outDir, targets, sources, versioned, includeThree, videosDir = VIDEOS_DIR) {
-  copyRuntimeBase(RUNTIME_BASE_DIR, path.join(outDir, 'base'), { includeThree });
-  copyIfExists(path.join(videosDir, 'base'), path.join(outDir, 'base'));
+function buildStaticSite(outDir, targets, sources, versioned, includeThree, videosDir = VIDEOS_DIR, includeRuntime = true) {
+  if (includeRuntime) {
+    copyRuntimeBase(RUNTIME_BASE_DIR, path.join(outDir, 'base'), { includeThree });
+    copyIfExists(path.join(videosDir, 'base'), path.join(outDir, 'base'));
+  }
   copyIfExists(path.join(videosDir, 'assets'), path.join(outDir, 'assets'));
   copyIfExists(path.join(videosDir, 'themes'), path.join(outDir, 'themes'));
 
@@ -342,6 +409,10 @@ function buildStaticSite(outDir, targets, sources, versioned, includeThree, vide
 export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), options = {}) {
   const projectRoot = options.projectRoot ? path.resolve(options.projectRoot) : ROOT;
   const videosDir = options.projectRoot ? path.join(projectRoot, 'videos') : VIDEOS_DIR;
+  const includeRuntime = options.includeRuntime !== false;
+  if (!includeRuntime && options.offlinePack) {
+    throw new Error('Cannot combine --offline-pack with --no-runtime: offline packs must include runtime assets');
+  }
   const targets = videoIds && videoIds.length ? videoIds : listVideoIds(videosDir);
   if (!targets.length) throw new Error('No videos found under videos/ to bundle.');
   const sources = targets.map(id => resolveVideoSource(id, videosDir));
@@ -350,8 +421,17 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
     [...sources, path.join(videosDir, 'themes'), path.join(videosDir, 'assets')],
     options.includeThree
   );
+  const customBaseOverrides = includeRuntime ? listCustomBaseOverrides(videosDir) : [];
   withBundleOutput(outDir, staging => {
-    buildStaticSite(staging, targets, sources, versioned, includeThree, videosDir);
+    buildStaticSite(staging, targets, sources, versioned, includeThree, videosDir, includeRuntime);
+    writePackageMetadata(staging, {
+      layout: 'site',
+      engineVersion: readBasePackageVersion(),
+      runtimeIncluded: includeRuntime,
+      customBaseOverrides,
+      includesThree: includeThree,
+      videos: targets,
+    });
     if (options.offlinePack) {
       injectOfflineManifestLink(path.join(staging, 'index.html'), './offline-manifest.json');
       injectOfflineUnzipGuard(path.join(staging, 'index.html'), { checkGlobal: 'VIDEO_MANIFEST' });
@@ -361,17 +441,41 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
         label: options.label || '',
       });
     }
-  });
+  }, projectRoot);
   console.log(`✅ Bundled ${targets.length} video(s) + standalone runtime -> ${outDir}`);
   return outDir;
 }
 
+// 导出纯公共运行时目录（供服务端挂载外置 base/*），写入不可变版本清单。
+export function exportRuntimeAssets(outDir, options = {}) {
+  const projectRoot = options.projectRoot ? path.resolve(options.projectRoot) : ROOT;
+  const includeThree = options.includeThree !== false;
+  const targetOut = outDir || path.join(projectRoot, 'dist/runtime');
+  withBundleOutput(targetOut, staging => {
+    copyRuntimeBase(RUNTIME_BASE_DIR, staging, { includeThree });
+    const files = [...collectRelFiles(staging)].sort();
+    const meta = {
+      schemaVersion: 1,
+      engineVersion: readBasePackageVersion(),
+      protocol: 'html-video-player-v1',
+      protocolVersion: 1,
+      includesThree: includeThree,
+      files,
+    };
+    fs.writeFileSync(path.join(staging, RUNTIME_METADATA_FILE), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+  }, projectRoot);
+  console.log(`✅ Exported standalone runtime (${readBasePackageVersion()}) -> ${targetOut}`);
+  return targetOut;
+}
+
 if (isMainModule(import.meta.url)) {
-  const { targets, outDir, single, offlinePack, includeThree } = parseBundleArgs(process.argv.slice(2));
-  if (single) {
+  const { targets, outDir, single, offlinePack, includeThree, noRuntime, runtimeOnly, noThree } = parseBundleArgs(process.argv.slice(2));
+  if (runtimeOnly) {
+    exportRuntimeAssets(outDir, { includeThree: !noThree });
+  } else if (single) {
     if (targets.length !== 1) throw new Error(`"--single" requires a single video id, got: ${targets.join(', ') || '(none)'}`);
-    bundleSingleVideo(targets[0], outDir, ROOT, { offlinePack, includeThree });
+    bundleSingleVideo(targets[0], outDir, ROOT, { offlinePack, includeThree, includeRuntime: !noRuntime });
   } else {
-    bundleStaticSite(targets, outDir, { offlinePack, includeThree });
+    bundleStaticSite(targets, outDir, { offlinePack, includeThree, includeRuntime: !noRuntime });
   }
 }

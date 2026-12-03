@@ -1,5 +1,6 @@
 /* 父页面 SDK，可独立导入，不加载课程播放器和样式。 */
 const protocol = 'html-video-player-v1';
+const protocolVersion = 1;
 const modes = Object.freeze({ STANDARD: 'standard', SANDBOX: 'sandbox' });
 const modeParameter = 'html-video-mode';
 const hostParameter = 'html-video-host-origin';
@@ -286,6 +287,9 @@ function remoteSession(port, hello, display, sessionOptions = {}) {
     patch({ display: childDisplay });
   }
   syncDisplay();
+  if (!player.runtime) {
+    player.runtime = createFallbackRuntimeGroup(hello, sessionOptions.mode || modes.STANDARD, () => closed);
+  }
   return {
     player: Object.freeze(player), receive, syncDisplay,
     close() {
@@ -297,8 +301,49 @@ function remoteSession(port, hello, display, sessionOptions = {}) {
   };
 }
 
+function validateExpectedEngineVersion(value) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new TypeError('expectedEngineVersion must be a non-empty string');
+  }
+  return value.trim();
+}
+
+function validateReadyHandshake(message, mode, expectedEngineVersion) {
+  if ((message.mode ?? modes.STANDARD) !== mode) {
+    return new DOMException('Player embedding mode does not match the host declaration', 'SecurityError');
+  }
+  if (message.protocolVersion !== undefined && message.protocolVersion !== protocolVersion) {
+    return new DOMException(`Unsupported player protocol version: ${message.protocolVersion}`, 'VersionError');
+  }
+  if (expectedEngineVersion && message.engineVersion !== expectedEngineVersion) {
+    return new DOMException(
+      `Engine version mismatch: expected ${expectedEngineVersion}, got ${message.engineVersion ?? 'unknown'}`,
+      'VersionError'
+    );
+  }
+  return null;
+}
+
+function createFallbackRuntimeGroup(hello, mode, isClosed) {
+  const snapshot = freezeData({
+    engineVersion: typeof hello.engineVersion === 'string' ? hello.engineVersion : null,
+    protocol,
+    protocolVersion: hello.protocolVersion ?? protocolVersion,
+    mode,
+  });
+  return Object.freeze({
+    getSnapshot: () => snapshot,
+    subscribe() {
+      if (isClosed()) throw new DOMException('Player disconnected', 'AbortError');
+      return () => {};
+    },
+  });
+}
+
 export function connectPlayer(iframe, options = {}) {
   const mode = embeddingMode(options.mode);
+  const expectedEngineVersion = validateExpectedEngineVersion(options.expectedEngineVersion);
   validateDeclaredMode(iframe, mode);
   validateSandboxAttribute(iframe, mode, Boolean(options.sandboxedByHeader));
   const target = new URL(options.origin || iframe.src, iframe.ownerDocument.baseURI);
@@ -344,8 +389,9 @@ export function connectPlayer(iframe, options = {}) {
     if (message.type === 'closed') { waitForNavigation(); return; }
     if (message.type === 'error') { fail(remoteError(message.error)); return; }
     if (message.type !== 'ready') { session?.receive(message); return; }
-    if ((message.mode ?? modes.STANDARD) !== mode) {
-      fail(new DOMException('Player embedding mode does not match the host declaration', 'SecurityError'));
+    const mismatch = validateReadyHandshake(message, mode, expectedEngineVersion);
+    if (mismatch) {
+      fail(mismatch);
       return;
     }
     session?.close();

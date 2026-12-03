@@ -75,6 +75,12 @@ test('docs links, CLI commands, bitrate defaults and package exports stay in syn
   }
   assert.match(readRel('skills/html-video/references/player-host.md'), /loadingProgress/);
   assert.match(readRel('skills/html-video/references/player-host.en.md'), /loadingProgress/);
+  for (const hostDoc of ['skills/html-video/references/player-host.md', 'skills/html-video/references/player-host.en.md']) {
+    const hostTxt = readRel(hostDoc);
+    for (const token of ['expectedEngineVersion', 'html-video-package.json', 'getCues', '--runtime-only', 'allow="autoplay"']) {
+      assert.ok(hostTxt.includes(token), `${hostDoc} missing host mounting doc token: ${token}`);
+    }
+  }
   assert.match(readRel('skills/html-video/references/external-sources.md'), /runSteps/);
   assert.match(readRel('skills/html-video/references/frame-interfaces.md'), /getPerf/);
 

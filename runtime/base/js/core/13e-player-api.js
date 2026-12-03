@@ -177,8 +177,43 @@
       return fn.setLang(entry?.code || code).then(lang => lang || V.getBaseLang() || 'zh-CN');
     }
 
+    function appendSceneSubtitleCues(scene, sceneIndex, out) {
+      // 与 10-subtitles.js 保持单一真相源：存在精细断句 subCues 时优先导出，否则回退到整句 cues。
+      const list = Array.isArray(scene.subCues) && scene.subCues.length ? scene.subCues : (scene.cues || []);
+      const baseStart = Number(scene.start) || 0;
+      for (let i = 0; i < list.length; i++) {
+        const cue = list[i];
+        if (!cue || !cue.text) continue;
+        out.push({
+          sceneIndex,
+          cueIndex: i,
+          start: baseStart + (Number(cue.start) || 0),
+          end: baseStart + (Number(cue.end) || 0),
+          text: String(cue.text),
+          speaker: cue.speaker || null,
+        });
+      }
+    }
+
+    function readSubtitleCues() {
+      const out = [];
+      for (let i = 0; i < V.scenes.length; i++) {
+        appendSceneSubtitleCues(V.scenes[i], i, out);
+      }
+      return out;
+    }
+
     function capabilityDefinitions() {
       return {
+        runtime: {
+          read: () => ({
+            engineVersion: typeof V.VERSION === 'string' ? V.VERSION : null,
+            protocol: 'html-video-player-v1',
+            protocolVersion: 1,
+            mode: rt.embedding?.mode || 'standard',
+          }),
+          commands: {},
+        },
         playback: { read: readPlayback, commands: {
           play: () => V.player.play(), pause: () => V.player.pause(), replay: () => V.player.replay(),
           retry: fn.retryPlaybackAssets,
@@ -194,7 +229,7 @@
           setVoiceEnabled: V.setVoice, setBgmEnabled: V.setBgm, toggleVoice: S.audioRt.toggleVoiceFromMenu,
           toggleBgm: S.audioRt.toggleBgmFromMenu, unlock: S.audioRt.unlockBlockedAudio } },
         subtitles: { read: () => ({ visible: S.showSubs, appearanceAvailable: !V.pptMode, ...rt.subtitlesRuntime.getAppearance() }),
-          commands: { setVisible: fn.setSubs, setAppearance: setSubtitleAppearance } },
+          commands: { setVisible: fn.setSubs, setAppearance: setSubtitleAppearance, getCues: readSubtitleCues } },
         locale: { read: () => ({ code: S.catalog.lang, dir: S.catalog.dir, pending: S.pendingLang, options: S.catalog.locales, strings: S.catalog.strings }),
           commands: { setLanguage: setHostLanguage } },
         presentation: { read: () => ({ mode: V.environment.mode, canSwitch: S.catalog.ppt && !RECORD, pages: S.catalog.pages,

@@ -2,6 +2,7 @@
 (function (V) {
   if (typeof window === 'undefined' || !window.parent || window.parent === window) return;
   const protocol = 'html-video-player-v1';
+  const protocolVersion = 1;
   let current = null, parentOrigin = null, generation = 0;
   const embedding = V._rt.embedding;
 
@@ -94,7 +95,14 @@
     port.onmessage = receive;
     port.onmessageerror = close;
     port.addEventListener('close', close);
-    port.postMessage({ type: 'ready', mode: embedding.mode, methods, snapshots });
+    port.postMessage({
+      type: 'ready',
+      mode: embedding.mode,
+      protocolVersion,
+      engineVersion: typeof V.VERSION === 'string' ? V.VERSION : null,
+      methods,
+      snapshots,
+    });
     return { close, port };
   }
 

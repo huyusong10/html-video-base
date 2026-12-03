@@ -9,6 +9,7 @@ const SRC_DIR = path.join(PKG_ROOT, 'runtime/base/js/src');
 const OUT_ENGINE = path.join(PKG_ROOT, 'runtime/base/js/engine.js');
 const OUT_ESM = path.join(PKG_ROOT, 'runtime/base/js/index.mjs');
 const OUT_CLIENT = path.join(PKG_ROOT, 'runtime/base/js/frame-client.js');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8')).version;
 
 const embeddingSrc = fs.readFileSync(path.join(SRC_DIR, 'embedding-policy.js'), 'utf8').trim();
 const frameClientSrc = fs.readFileSync(path.join(SRC_DIR, 'frame-client.js'), 'utf8').trim();
@@ -19,6 +20,7 @@ const engineEmbeddingBlock = [
   '(function (root) {',
   embeddingSrc,
   'const V = root.V = root.V || {};',
+  `Object.defineProperty(V, 'VERSION', { value: ${JSON.stringify(PKG_VERSION)}, enumerable: true, configurable: true });`,
   '(V._rt = V._rt || {}).embedding = createEmbeddingPolicy(root);',
   '})(globalThis);',
 ].join('\n');

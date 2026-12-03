@@ -120,7 +120,7 @@ Add shortcut scripts to your project `package.json` alongside installing `html-v
 | `html-video storyboard [id] [out.html] [--per-cue] [--pdf] [--lang en]` | Export single-file storyboard review sheet |
 | `html-video pptx <id> [out.pptx \| --publish] [--mode image\|editable] [--pages 1,3-5] [--lang en]` | Export image or hybrid editable PPTX slides with speaker notes |
 | `html-video render [id] [out.mp4] [--workers N] [--scene K] [--range a:b] [--fps N] [--res 4k\|WxH] [--scale N] [--encoder auto\|libx264\|h264_nvenc\|h264_qsv] [--quality N] [--preset P] [--lang en] [--no-bgm] [--no-cache] [--no-frame-reuse]` | Render MP4 with incremental scene cache and identical-frame reuse |
-| `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--out dist]` | Bundle slim standalone runtime (automatically omits or keeps Three.js) |
+| `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--no-runtime \| --runtime-only] [--out dist]` | Bundle standalone static output with `html-video-package.json` (supports `--no-runtime` content packs and `--runtime-only` runtime export) |
 
 ---
 

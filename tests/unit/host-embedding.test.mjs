@@ -269,3 +269,53 @@ test('host handshake immediately surfaces deferred startup policy errors instead
   assert.equal(port.messages[0].error.name, 'TypeError');
   assert.equal(port.closed, true);
 });
+
+test('host SDK validates engineVersion and protocolVersion and synthesizes fallback runtime snapshot', async () => withChannels(async () => {
+  const plain = hostFixture();
+  assert.throws(() => connectPlayer(plain.iframe, { expectedEngineVersion: '' }), TypeError);
+  assert.throws(() => connectPlayer(plain.iframe, { expectedEngineVersion: 123 }), TypeError);
+
+  const pinnedOk = hostFixture({ sandbox: 'allow-scripts' });
+  pinnedOk.iframe.src = playerUrl(pinnedOk.iframe.src, { mode: 'sandbox', window: scope });
+  const okConn = connectPlayer(pinnedOk.iframe, { mode: 'sandbox', expectedEngineVersion: '2.12.0' });
+  TestChannel.last.port1.onmessage({
+    data: {
+      ...ready('sandbox', { methods: { runtime: [] } }),
+      protocolVersion: 1,
+      engineVersion: '2.12.0',
+      snapshots: {
+        ...ready('sandbox').snapshots,
+        runtime: { engineVersion: '2.12.0', protocol: 'html-video-player-v1', protocolVersion: 1, mode: 'sandbox' },
+      },
+    },
+  });
+  const okPlayer = await okConn.whenReady();
+  assert.deepEqual(okPlayer.runtime.getSnapshot(), {
+    engineVersion: '2.12.0', protocol: 'html-video-player-v1', protocolVersion: 1, mode: 'sandbox',
+  });
+  okConn.disconnect();
+
+  const verMismatch = hostFixture({ sandbox: 'allow-scripts' });
+  verMismatch.iframe.src = playerUrl(verMismatch.iframe.src, { mode: 'sandbox', window: scope });
+  const badVerConn = connectPlayer(verMismatch.iframe, { mode: 'sandbox', expectedEngineVersion: '2.12.0' });
+  const badVerPort = TestChannel.last.port1;
+  badVerPort.onmessage({ data: { ...ready('sandbox'), protocolVersion: 1, engineVersion: '2.11.0' } });
+  await assert.rejects(() => badVerConn.whenReady(), error => error.name === 'VersionError');
+  assert.equal(badVerPort.closed, true);
+
+  const protoMismatch = hostFixture();
+  const badProtoConn = connectPlayer(protoMismatch.iframe);
+  const badProtoPort = TestChannel.last.port1;
+  badProtoPort.onmessage({ data: { ...ready('standard'), protocolVersion: 2, engineVersion: '2.12.0' } });
+  await assert.rejects(() => badProtoConn.whenReady(), error => error.name === 'VersionError');
+  assert.equal(badProtoPort.closed, true);
+
+  const legacy = hostFixture();
+  const legacyConn = connectPlayer(legacy.iframe);
+  TestChannel.last.port1.onmessage({ data: ready('standard') });
+  const legacyPlayer = await legacyConn.whenReady();
+  assert.deepEqual(legacyPlayer.runtime.getSnapshot(), {
+    engineVersion: null, protocol: 'html-video-player-v1', protocolVersion: 1, mode: 'standard',
+  });
+  legacyConn.disconnect();
+}));

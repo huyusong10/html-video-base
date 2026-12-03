@@ -301,3 +301,51 @@ test('input path component safety and module import isolation', async () => {
     assert.ok(fs.existsSync(path.join(directOut, 'index.html')));
   });
 });
+
+test('bundle emits package metadata, supports --no-runtime content packs and --runtime-only export', async () => {
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8')).version;
+  const { bundleSingleVideo, bundleStaticSite, exportRuntimeAssets, PACKAGE_METADATA_FILE, RUNTIME_METADATA_FILE } =
+    await import('../../tools/bundle.mjs');
+
+  await withTempDir('bundle-meta-', async root => {
+    fs.mkdirSync(path.join(root, 'videos/demo'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'videos/base'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'videos/demo/index.html'), '<!doctype html><script src="../base/js/engine.js"></script>');
+    fs.writeFileSync(path.join(root, 'videos/base/custom.css'), '/* custom */');
+
+    const singleOut = path.join(root, 'out-single');
+    bundleSingleVideo('demo', singleOut, root, { offlinePack: true });
+    const singleMeta = JSON.parse(fs.readFileSync(path.join(singleOut, PACKAGE_METADATA_FILE), 'utf8'));
+    assert.equal(singleMeta.schemaVersion, 1);
+    assert.equal(singleMeta.layout, 'single');
+    assert.equal(singleMeta.engineVersion, pkgVersion);
+    assert.equal(singleMeta.runtimeIncluded, true);
+    assert.deepEqual(singleMeta.customBaseOverrides, ['custom.css']);
+    assert.deepEqual(singleMeta.videos, ['demo']);
+    const offline = JSON.parse(fs.readFileSync(path.join(singleOut, 'offline-manifest.json'), 'utf8'));
+    assert.equal(offline.files.some(f => f.path === PACKAGE_METADATA_FILE), false);
+
+    const noRuntimeOut = path.join(root, 'out-no-runtime');
+    bundleSingleVideo('demo', noRuntimeOut, root, { includeRuntime: false });
+    assert.equal(fs.existsSync(path.join(noRuntimeOut, 'base')), false);
+    const slimMeta = JSON.parse(fs.readFileSync(path.join(noRuntimeOut, PACKAGE_METADATA_FILE), 'utf8'));
+    assert.equal(slimMeta.runtimeIncluded, false);
+    assert.deepEqual(slimMeta.customBaseOverrides, []);
+    assert.throws(() => bundleStaticSite(['demo'], path.join(root, 'bad-site'), { projectRoot: root, includeRuntime: false, offlinePack: true }), /Cannot combine/);
+
+    const runtimeFullOut = path.join(root, 'out-runtime-full');
+    exportRuntimeAssets(runtimeFullOut, { projectRoot: root });
+    const rtMeta = JSON.parse(fs.readFileSync(path.join(runtimeFullOut, RUNTIME_METADATA_FILE), 'utf8'));
+    assert.equal(rtMeta.engineVersion, pkgVersion);
+    assert.equal(rtMeta.includesThree, true);
+    assert.ok(rtMeta.files.includes('js/engine.js') && rtMeta.files.includes('js/frame-client.js') && rtMeta.files.includes('js/gl.js'));
+    assert.equal(fs.existsSync(path.join(runtimeFullOut, 'js/player-host.mjs')), false);
+
+    const cliRuntimeOut = path.join(root, 'out-runtime-cli');
+    runCliCmd(['bundle', '--runtime-only', '--no-three', '--out', cliRuntimeOut], root);
+    const cliRtMeta = JSON.parse(fs.readFileSync(path.join(cliRuntimeOut, RUNTIME_METADATA_FILE), 'utf8'));
+    assert.equal(cliRtMeta.includesThree, false);
+    assert.equal(fs.existsSync(path.join(cliRuntimeOut, 'js/gl.js')), false);
+    assert.equal(fs.existsSync(path.join(cliRuntimeOut, 'js/engine.js')), true);
+  });
+});

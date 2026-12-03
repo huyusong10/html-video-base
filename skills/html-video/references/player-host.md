@@ -49,11 +49,11 @@ const stop = connection.subscribe((player, error) => {
 });
 ```
 
-`container` 包含 iframe 和宿主底栏，以便一起全屏，省略时使用 iframe。默认从 iframe 地址推导课程 origin，重定向到其他 origin 的课程可显式传入 `origin`。连接限于 HTTP(S)。`timeoutMs` 默认 60000 毫秒，应覆盖课程首帧准备时间。可用 `await connection.whenReady()` 获取当前会话的播放器。持续挂载的底栏使用 `connection.subscribe()`，这样视频与 PPT 相互导航、iframe 刷新时都能取得新会话。旧会话的待处理调用以 `AbortError` 结束。移除宿主前调用 `stop()`、`unmount()` 和 `connection.disconnect()`。
+`container` 包含 iframe 和宿主底栏，以便一起全屏，省略时使用 iframe。默认从 iframe 地址推导课程 origin，重定向到其他 origin 的课程可显式传入 `origin`。连接限于 HTTP(S)。`timeoutMs` 默认 60000 毫秒，应覆盖课程首帧准备时间。`expectedEngineVersion` 可传入宿主策略锁定的精确引擎版本号，握手 `ready` 上报的 `engineVersion` 不一致或 `protocolVersion` 不受支持时，会立即断开连接并抛出 `VersionError`。可用 `await connection.whenReady()` 获取当前会话的播放器。持续挂载的底栏使用 `connection.subscribe()`，这样视频与 PPT 相互导航、iframe 刷新时都能取得新会话。旧会话的待处理调用以 `AbortError` 结束。移除宿主前调用 `stop()`、`unmount()` 和 `connection.disconnect()`。
 
 ### 宿主显式声明嵌入模式
 
-`connectPlayer(iframe, { mode, sandboxedByHeader })` 支持 `standard` 和 `sandbox`。默认保持 `standard`（不开启沙箱），兼容普通同源或跨源接入，且不按握手失败自动降级；`sandbox` 用于单域名部署下借浏览器不透明源隔离课程页面的场景。`connectPlayer` 会在发送握手前同步核对 iframe 的 `sandbox` 属性：若 `mode` 为 `standard` 但 iframe 带了不含 `allow-same-origin` 的 `sandbox` 属性，或 `mode` 为 `sandbox` 但存在 `allow-same-origin`，均立即同步抛错；`mode: 'sandbox'` 下未设 `sandbox` 属性也会拒绝建连，若沙箱由 HTTP 响应头 `Content-Security-Policy: sandbox allow-scripts` 施加，须显式传入 `sandboxedByHeader: true`。
+`connectPlayer(iframe, { mode, sandboxedByHeader, expectedEngineVersion })` 支持 `standard` 和 `sandbox`。默认保持 `standard`（不开启沙箱），兼容普通同源或跨源接入，且不按握手失败自动降级；`sandbox` 用于单域名部署下借浏览器不透明源隔离课程页面的场景。`connectPlayer` 会在发送握手前同步核对 iframe 的 `sandbox` 属性：若 `mode` 为 `standard` 但 iframe 带了不含 `allow-same-origin` 的 `sandbox` 属性，或 `mode` 为 `sandbox` 但存在 `allow-same-origin`，均立即同步抛错；`mode: 'sandbox'` 下未设 `sandbox` 属性也会拒绝建连，若沙箱由 HTTP 响应头 `Content-Security-Policy: sandbox allow-scripts` 施加，须显式传入 `sandboxedByHeader: true`。
 
 | 模式 | 浏览器环境 | 初始化校验 |
 | :--- | :--- | :--- |
@@ -82,10 +82,11 @@ const player = await connection.whenReady();
 
 在单域名下启用 `sandbox="allow-scripts"`（不带 `allow-same-origin`）时，浏览器会将课程置为不透明来源（`origin === 'null'`），业务与部署侧须遵守以下约束：
 
-1. **服务端安全响应头**：单域名部署不可仅依赖前端 `<iframe sandbox>` 与 URL fragment，静态内容服务端必须下发 `Content-Security-Policy: frame-ancestors <允许的宿主>`，并按需配合 `CSP: sandbox allow-scripts` 或服务端注入 `globalThis.__htmlVideoHostConfig`，防止恶意页面直接打开或跨站嵌入课程并伪造启动参数；含受管子页面时同步配置 `frame-src` 收敛可加载子页面范围。
-2. **静态资源 CORS 边界**：不透明来源发出 ES Module（含模板可选的 `import '../base/js/gl.js'`）、`@font-face` 自定义字体和 `fetch()` 请求时均会携带 `Origin: null` 并强制走 CORS 校验。静态资源网关须对公开静态资源返回 `Access-Control-Allow-Origin: *`（严禁对带鉴权接口反射 `Origin: null`）；若网关不放开，沙箱课程不得启用 ES Module 或自定义字体。
-3. **宿主 SDK 与静态产物隔离**：宿主须通过 npm 包或宿主自有可信域名托管 `player-host.mjs`，禁止从被隔离的课程目录导入 SDK。
-4. **旧版子页退场节奏**：`V.iframeSource` 对未升级至 `frame-client.js` 的旧版 `window.postMessage` 子页回退仅保留在 `standard` 模式（首次命中会输出弃用告警），`sandbox` 模式已禁用，该兼容分支计划于 `3.0` 正式移除。
+1. **服务端安全响应头与嵌套子页策略**：入口页面必须由服务端下发 `Content-Security-Policy: frame-ancestors <允许的宿主>`，并按需配合 `CSP: sandbox allow-scripts` 或服务端注入 `globalThis.__htmlVideoHostConfig` 及 `frame-src` 限制。受管子页面在入口不透明来源（`origin === 'null'`）下不可复用域名式 `frame-ancestors`，应采用「会话绑定 capability 校验 + `CSP: sandbox allow-scripts` + `Referrer-Policy: no-referrer` + 子页禁用宿主播放协议」四层兜底，且服务端勿将不透明来源的 `Sec-Fetch-Site: cross-site` 资源请求误拦。
+2. **静态资源 CORS 与外置运行时跳转**：不透明来源发出 ES Module（含模板可选的 `import '../base/js/gl.js'`）、`@font-face` 自定义字体和 `fetch()` 请求时均会携带 `Origin: null` 并强制走 CORS 校验；同时它不会携带 `SameSite=Lax/Strict` 会话 Cookie，鉴权请求必须由服务端通过 capability 反查会话与权限。静态资源网关须对公开静态资源返回 `Access-Control-Allow-Origin: *`（严禁对带鉴权接口反射 `Origin: null`）；若外置运行时采用 `302` 重定向，**`302` 响应本身与目标静态资源响应都必须返回 `Access-Control-Allow-Origin: *`**，入口页配合 `Referrer-Policy: no-referrer` 防止 capability 经 `Referer` 泄露。
+3. **服务端 `base/*` 虚拟挂载与版本锁定**：`html-video bundle` 会输出 `html-video-package.json`（含 `engineVersion`、`runtimeIncluded`、`customBaseOverrides`），`html-video bundle --runtime-only` 可导出供静态托管的版本化运行时目录（附 `runtime-meta.json`），`--no-runtime` 支持导出不含 `base/` 的纯内容包。服务端在 `/cap/<token>/base/*` 路由层按课程策略分派包内 `base/*`（内置模式）或受控版本目录（外置模式），配合 `connectPlayer(..., { expectedEngineVersion })` 校验真实运行时版本，即可原子切换整套引擎与受管子页且无需修改课件入口、也不注入外部时钟劫持脚本（外部 `rAF`/`setTimeout` 劫持会破坏引擎内部分片让路与状态节流）；接入音频时需给 `<iframe>` 配置 `allow="autoplay"`。
+4. **宿主 SDK 与静态产物隔离**：宿主须通过 npm 包或宿主自有可信域名托管 `player-host.mjs`，禁止从被隔离的课程目录导入 SDK。
+5. **旧版子页退场节奏**：`V.iframeSource` 对未升级至 `frame-client.js` 的旧版 `window.postMessage` 子页回退仅保留在 `standard` 模式（首次命中会输出弃用告警），`sandbox` 模式已禁用，该兼容分支计划于 `3.0` 正式移除。
 
 | 能力 | 沙箱模式行为 | 宿主或部署要求 |
 | :--- | :--- | :--- |
@@ -101,12 +102,13 @@ const player = await connection.whenReady();
 
 | 能力 | 快照中的主要字段 | 操作 |
 |---|---|---|
+| `runtime` | `engineVersion, protocol, protocolVersion, mode` | 只读运行时与协议元数据，供宿主核对锁定的引擎版本与嵌入模式 |
 | `playback` | `ready, available, playRequested, advancing, ended, buffering, loadingProgress, loadingLabel, errorCode, error, canRetry, sandbox` | `play(), pause(), replay(), retry()`。缓冲、拖动、切语言期间可保留播放意图；外部受管源在初始化并上报进度时通过 `loadingProgress`（0 到 1 或 `null`）与 `loadingLabel` 同步进度 |
 | `timeline` | `now, duration, scrubbing, canScrub`，时间单位为秒 | `seek(t), beginScrub(t), previewScrub(t), endScrub(t?)`。松手、取消或失焦时结束拖动，省略时间则提交最近预览位置 |
 | `chapters` | `items, current, showMarks`。每章含 `id, index, title, start, duration, page` | `select(idOrIndex), next(), previous(), search(query), openResult(hit.time)`。幕序号从 0 开始，PPT 中 `page === null` 的幕没有可选页 |
 | `speed` | `available, rate, rates` | `setRate(rate)` |
 | `audio` | `available, volume, muted, muteSelected, hasVoice, hasBgm, voiceEnabled, bgmEnabled, voiceAudible, bgmAudible, blocked` | `setVolume(0…1), setMuted(on), setVoiceEnabled(on), setBgmEnabled(on), toggleVoice(), toggleBgm(), unlock()`。Enabled 表示用户选择，Audible 表示综合静音与轨道选择后的开关状态，浏览器阻止播放另看 blocked |
-| `subtitles` | `visible, appearanceAvailable, size, align` | `setVisible(on), setAppearance({size, align})`。可只传一项。字号选 `small / medium / large`，对齐选 `left / center`，视频模式沿用课程偏好持久化 |
+| `subtitles` | `visible, appearanceAvailable, size, align` | `setVisible(on), setAppearance({size, align}), getCues()`。前两项可只传一项（字号 `small / medium / large`，对齐 `left / center`）；`getCues()` 按当前语种返回只读绝对时间字幕列表（`{ sceneIndex, cueIndex, start, end, text, speaker }`），供宿主自绘字幕或与补充字幕并轨 |
 | `locale` | `code, dir, options, pending, strings` | `await setLanguage(code)` 返回实际生效语言。代码大小写按注册项归一，未声明的语种抛错，`locales: true` 可按语言标识动态加载 |
 | `presentation` | `mode, canSwitch, page, pages` | `next(), previous(), goToPage(page), getModeLink(mode), setMode('ppt' / 'interactive')`。页码从 1 开始。模式切换会导航课程文档 |
 | `display` | `external, fullscreen, webFullscreen, canFullscreen, canWebFullscreen, reservedBottom, overlayBottom` | `setFullscreen(on), setWebFullscreen(on), setInsets({reservedBottom, overlayBottom})` |

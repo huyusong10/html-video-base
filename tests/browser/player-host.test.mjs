@@ -8,6 +8,8 @@ import { startVideoServer } from '../../tools/server.mjs';
 import { withTempDir } from '../helpers/temp-dir.mjs';
 import { withSharedBrowser } from '../helpers/browser-pool.mjs';
 
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8')).version;
+
 function makeCourse(videos, hostOrigin) {
   const dir = path.join(videos, 'demo');
   fs.mkdirSync(path.join(dir, 'locales'), { recursive: true });
@@ -72,11 +74,14 @@ async function checkLocal(page, origin) {
     p.playback.pause(); p.chapters.select('end');
     return {
       stable, notifications, bottom, held, resumed, chapter: p.chapters.getSnapshot().current,
-      subtitle: p.subtitles.getSnapshot(), ready: p.playback.getSnapshot().ready,
+      subtitle: p.subtitles.getSnapshot(), cues: p.subtitles.getCues(),
+      runtime: p.runtime.getSnapshot(), ready: p.playback.getSnapshot().ready,
       bar: !!document.getElementById('controls'), strings: p.locale.getSnapshot().strings, action: p.actions.run('inspect'),
     };
   });
   assert.deepEqual([data.bar, data.ready, data.stable, data.notifications, data.bottom], [false, true, true, 1, 60]);
+  assert.deepEqual(data.runtime, { engineVersion: PKG_VERSION, protocol: 'html-video-player-v1', protocolVersion: 1, mode: 'standard' });
+  assert.deepEqual(data.cues.map(c => [c.sceneIndex, c.start, c.end, c.text]), [[0, 0, 4, '歡迎'], [1, 4, 8, '再見']]);
   assert.deepEqual(data.held, [true, false]);
   assert.equal(data.resumed, true);
   assert.equal(data.chapter, 1);
@@ -124,11 +129,14 @@ async function checkLocale(page) {
     return {
       actual, code: l.code, dir: l.dir, lang: l.strings.language, fallback: l.strings.retryPlayback,
       first: p.chapters.getSnapshot().items[0].title, search: await p.chapters.search('أهلاً'),
+      cues: await p.subtitles.getCues(), runtime: p.runtime.getSnapshot(),
       time: p.timeline.getSnapshot().now, duration: p.timeline.getSnapshot().duration,
       link: await p.navigation.getDeepLink(), action: p.actions.getSnapshot().items.find(a => a.id === 'inspect'), mixed,
     };
   });
   assert.deepEqual([result.actual, result.code, result.dir, result.lang, result.fallback], ['ar', 'ar', 'rtl', 'اللغة', 'Retry']);
+  assert.deepEqual(result.runtime, { engineVersion: PKG_VERSION, protocol: 'html-video-player-v1', protocolVersion: 1, mode: 'standard' });
+  assert.deepEqual(result.cues.map(c => [c.start, c.end, c.text]), [[0, 8, 'أهلاً'], [8, 14, 'وداعاً']]);
   assert.equal(result.first, 'مقدمة');
   assert.equal(result.action.label, 'تفحّص');
   assert.ok(result.search.length);

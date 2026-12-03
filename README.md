@@ -120,7 +120,7 @@ npx html-video bundle --all      # 打包免 node_modules 的纯静态站点到 
 | `html-video storyboard [id] [out.html] [--per-cue] [--pdf] [--lang en]` | 导出单文件图文分镜审阅单 |
 | `html-video pptx <id> [out.pptx \| --publish] [--mode image\|editable] [--pages 1,3-5] [--lang en]` | 导出图片版或混合可编辑 PPTX 讲稿 |
 | `html-video render [id] [out.mp4] [--workers N] [--scene K] [--range a:b] [--fps N] [--res 4k\|WxH] [--scale N] [--encoder auto\|libx264\|h264_nvenc\|h264_qsv] [--quality N] [--preset P] [--lang en] [--no-bgm] [--no-cache] [--no-frame-reuse]` | 按幕缓存与静止帧复用导出 MP4 |
-| `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--out dist]` | 打包精简运行时静态包（按需自动裁剪或保留 Three.js） |
+| `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--no-runtime \| --runtime-only] [--out dist]` | 打包精简静态包并写入 `html-video-package.json`（支持内容精简包与独立运行时导出） |
 
 ---
 
