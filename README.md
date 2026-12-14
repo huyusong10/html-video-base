@@ -122,6 +122,12 @@ npx html-video bundle --all      # 打包免 node_modules 的纯静态站点到 
 | `html-video render [id] [out.mp4] [--workers N] [--scene K] [--range a:b] [--fps N] [--res 4k\|WxH] [--scale N] [--encoder auto\|libx264\|h264_nvenc\|h264_qsv] [--quality N] [--preset P] [--lang en] [--no-bgm] [--no-cache] [--no-frame-reuse]` | 按幕缓存与静止帧复用导出 MP4 |
 | `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--no-runtime \| --runtime-only] [--out dist]` | 打包精简静态包并写入 `html-video-package.json`（支持内容精简包与独立运行时导出） |
 
+### 改稿后怎样确认可以交付
+
+保留课程目录中的 `.html-video-build.json`。独立配音的课程修改了哪种语言，就用原配音参数重建该语言。`verify` 和 `render` 检查所选语种，`bundle` 检查整课。只重建英文后，过期的中文时序仍会阻止整课打包。旧课程没有构建记录时，工具会检查已有的朗读摘要和固化时间轴，并提示哪些文件无法核对。
+
+渲染日志中的 `Cache dependencies` 说明能否按幕复用，`misses` 列出需要重算的幕号，从 0 开始。公共脚本可能读取其他幕时，改一幕可能需要重算整课。运行时拼接外部地址或读取实时数据的课程，交付前请用 `--no-cache --no-frame-reuse` 导出对照版本。
+
 ---
 
 ## 文档索引（按需阅读）

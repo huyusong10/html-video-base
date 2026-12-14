@@ -1,10 +1,14 @@
 /* core/13c-player-chrome.js · 控制栏 DOM、自定义按钮/下载入口、章节/倍速/声音/字幕菜单、进度条拖放与 OSD */
 (function (V) {
   V._rt.factories.createPlayerChrome = function (ctx) {
-    const { S, fn, ui, RECORD, uiText, changed } = ctx;
-    const { clamp, h, toggle } = V.u;
+    const { S, fn, ui, sandboxState, RECORD, uiText } = ctx;
+    const { h, toggle } = V.u;
     const rt = V._rt;
-    const { getUiCfg, makeCtrlIcon, swapBtnIcon, fmtTime, fmtRate } = rt.ui;
+    const { getUiCfg, makeCtrlIcon, swapBtnIcon, fmtRate } = rt.ui;
+
+    const sound = rt.factories.createSoundMenu(ctx, { flashOsd, setOpenMenu });
+    const { syncSoundMenuUI, stepVolumeBy, bindVolumeWheel, positionSoundMenu, buildSoundMenu, isVolumeRange } = sound;
+    const { bindScrubber, mountHudTicks, buildChapters, mountProgress, refreshProgress, syncProgress } = rt.factories.createProgressControls(ctx, setOpenMenu);
 
     function buildCustomControlBtn(c, pos, uiCfg) {
       if (typeof c.render === 'function') return c.render(h, V);
@@ -173,73 +177,6 @@
     }
     V.flashOsd = flashOsd;
 
-    function syncVolumeSliderUI(st) {
-      const pct = st.muted ? 0 : Math.round(st.volume * 100);
-      if (ui.volRange) {
-        ui.volRange.value = String(pct);
-        ui.volRange.style.setProperty('--vol-pct', pct + '%');
-      }
-      if (ui.volVal) ui.volVal.textContent = pct + '%';
-    }
-
-    function syncSoundLabelsUI(st) {
-      if (ui.volRange) ui.volRange.setAttribute('aria-label', uiText('volAria'));
-      if (ui.soundVoiceTxt) ui.soundVoiceTxt.textContent = uiText('voiceItem');
-      if (ui.soundBgmTxt) ui.soundBgmTxt.textContent = uiText('bgmItem');
-      if (ui.soundMuteTxt) ui.soundMuteTxt.textContent = st.hasBgm ? uiText('muteAllItem') : uiText('muteItem');
-    }
-
-    function syncSoundMenuUI() {
-      if (!S.audioRt) return;
-      changed('audio');
-      const st = S.audioRt.getState(S.now);
-      if (ui.mute) {
-        const icons = getUiCfg(V._cfgSnapshot()).icons;
-        const [key, label] = S.audioRt.resolveSoundBtnSpec();
-        ui.mute.classList.toggle('is-off', st.muted);
-        ui.mute.classList.toggle('is-blocked', Boolean(st.audioBlocked && !st.muted));
-        ui.mute.dataset.soundMode = key;
-        swapBtnIcon(ui.mute, key, icons[key], label);
-      }
-      syncVolumeSliderUI(st);
-      syncSoundLabelsUI(st);
-      if (ui.soundVoice) { ui.soundVoice.hidden = !st.hasBgm; toggle(ui.soundVoice, 'on', st.voiceOn); }
-      if (ui.soundBgm) { ui.soundBgm.hidden = !st.hasBgm; toggle(ui.soundBgm, 'on', st.bgmOn); }
-      if (ui.soundSepBgm) ui.soundSepBgm.hidden = !st.hasBgm;
-      if (ui.soundAllMute) toggle(ui.soundAllMute, 'on', st.muted);
-    }
-
-    function stepVolumeBy(delta, showOsd = true) {
-      if (!S.audioRt) return;
-      const cur = S.audioRt.getState(S.now);
-      const base = cur.muted && cur.volume <= 0.001 ? 0 : cur.volume;
-      const next = Math.round(clamp(base + delta, 0, 1) * 100) / 100;
-      S.audioRt.setVolume(next);
-      if (!showOsd) return;
-      const pct = Math.round(next * 100);
-      flashOsd(pct <= 0 ? uiText('osdMutedZero') : uiText('osdVol', { pct }));
-    }
-
-    function bindVolumeWheel(el) {
-      if (!el || el._wheelBound) return;
-      el._wheelBound = true;
-      el.addEventListener('wheel', e => {
-        if (!e.deltaY) return;
-        e.preventDefault();
-        e.stopPropagation();
-        stepVolumeBy(e.deltaY < 0 ? 0.05 : -0.05, true);
-      }, { passive: false });
-    }
-
-    function positionSoundMenu(bar) {
-      if (!ui.soundMenu || !ui.mute || !bar) return;
-      const barRect = bar.getBoundingClientRect(), btnRect = ui.mute.getBoundingClientRect();
-      if (!barRect.width || !btnRect.width) return;
-      const menuW = ui.soundMenu.offsetWidth || 176;
-      const center = btnRect.left - barRect.left + btnRect.width / 2;
-      ui.soundMenu.style.left = Math.round(clamp(center - menuW / 2, 8, Math.max(8, barRect.width - menuW - 8))) + 'px';
-    }
-
     function restoreMenuFocus(bar, menu) {
       const trigger = {
         chap: '.chap-trigger', rate: '.rate-trigger', lang: '.lang-trigger',
@@ -289,60 +226,6 @@
       ui.rate.title = label;
       ui.rate.setAttribute('aria-label', label);
       if (ui.rate._icoKey !== txt) { ui.rate._icoKey = txt; ui.rate.textContent = txt; }
-    }
-
-    function mountHudTicks(uiCfg) {
-      const hudTrack = document.querySelector('#hud .hud-track');
-      if (!hudTrack) return;
-      hudTrack.querySelectorAll('.hud-tick').forEach(n => n.remove());
-      if (!uiCfg.chapterMarks || V.duration <= 0) return;
-      fn.chaptersList().forEach((ch, i) => {
-        if (i > 0) hudTrack.appendChild(h('i', { class: 'hud-tick', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }));
-      });
-    }
-
-    function mountTrackMarks(track, uiCfg) {
-      if (!track) return;
-      track.querySelectorAll('.mark').forEach(n => n.remove());
-      if (!uiCfg.chapterMarks || V.duration <= 0) return;
-      const refNode = track.querySelector('.thumb');
-      fn.chaptersList().forEach((ch, i) => {
-        if (i <= 0) return;
-        track.insertBefore(h('i', { class: 'mark', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }), refNode);
-      });
-    }
-
-    function bindTrackHoverHint(track) {
-      if (!track) return;
-      const tip = track.querySelector('.track-tip');
-      track.addEventListener('pointermove', e => {
-        if (!tip || V.duration <= 0) return;
-        const rect = track.getBoundingClientRect();
-        const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width));
-        const t = ratio * V.duration, ch = fn.activeChapterAt(t);
-        tip.textContent = ch ? `${String(ch.index + 1).padStart(2, '0')} ${ch.title}  ${fmtTime(t)}` : fmtTime(t);
-        const half = (tip.offsetWidth || 96) / 2;
-        tip.style.left = `${Math.round(clamp(ratio * rect.width, half, Math.max(half, rect.width - half)))}px`;
-        tip.classList.add('is-show');
-      });
-      const hideTip = () => { if (tip) tip.classList.remove('is-show'); };
-      track.addEventListener('pointerleave', hideTip);
-      track.addEventListener('pointercancel', hideTip);
-    }
-
-    function buildChapters(bar) {
-      const list = bar.querySelector('.chap-list'), trig = bar.querySelector('.chap-trigger');
-      ui.chapLabel = bar.querySelector('.chap-cur-txt');
-      if (!list || !trig) return;
-      ui.lastChapter = -1;
-      list.innerHTML = '';
-      ui.chapItems = S.catalog.chapters.map((sc, i) => {
-        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(i + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, fmtTime(sc.start)));
-        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); fn.selectChapter(i); if (!e.detail) trig.focus(); };
-        list.appendChild(item);
-        return item;
-      });
-      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
     }
 
     function buildRateMenu(bar, uiCfg) {
@@ -397,67 +280,12 @@
       renderLangMenuItems(bar, menu, trig, locales, active);
     }
 
-    function buildSoundMenu(bar) {
-      const menu = bar.querySelector('.sound-menu');
-      ui.soundMenu = menu;
-      if (!menu) return;
-      menu.innerHTML = '';
-      ui.volRange = h('input', { class: 'sound-vol-range', type: 'range', min: '0', max: '100', step: '1', value: '100', 'aria-label': uiText('volAria') });
-      ui.volVal = h('span', { class: 'sound-vol-val' }, '100%');
-      const volRow = h('div', { class: 'sound-vol-row' }, ui.volRange, ui.volVal);
-      volRow.onclick = e => e.stopPropagation();
-      ui.volRange.oninput = () => V.player.audio.setVolume(Number(ui.volRange.value) / 100);
-      ui.soundVoiceTxt = h('span', null, uiText('voiceItem'));
-      ui.soundBgmTxt = h('span', null, uiText('bgmItem'));
-      ui.soundVoice = h('div', { class: 'sound-item', 'data-sound': 'voice' }, ui.soundVoiceTxt, h('i', null, '✓'));
-      ui.soundBgm = h('div', { class: 'sound-item', 'data-sound': 'bgm' }, ui.soundBgmTxt, h('i', null, '✓'));
-      ui.soundSepBgm = h('div', { class: 'sound-sep' });
-      ui.soundMuteTxt = h('span', null, uiText('muteAllItem'));
-      ui.soundAllMute = h('div', { class: 'sound-item', 'data-sound': 'mute' }, ui.soundMuteTxt, h('i', null, '✓'));
-      ui.soundVoice.onclick = e => { e.stopPropagation(); V.player.audio.toggleVoice(); };
-      ui.soundBgm.onclick = e => { e.stopPropagation(); V.player.audio.toggleBgm(); };
-      ui.soundAllMute.onclick = e => { e.stopPropagation(); S.audioRt.setMuted(!S.audioRt.isAllMuted()); };
-      menu.append(volRow, h('div', { class: 'sound-sep' }), ui.soundVoice, ui.soundBgm, ui.soundSepBgm, ui.soundAllMute);
-      bindVolumeWheel(menu);
-      syncSoundMenuUI();
-    }
-
     function bindMenuAutoClose(bar) {
       const wrapSels = ['.chap-wrap', '.rate-wrap', '.lang-wrap', '.pptx-wrap', '.subs-wrap'];
       addEventListener('pointerdown', e => {
         const inMenuWrap = wrapSels.some(sel => bar.querySelector(sel)?.contains(e.target));
-        const inSound = ui.mute?.contains(e.target) || ui.soundMenu?.contains(e.target);
+        const inSound = sound.contains(e.target);
         if (!inMenuWrap && !inSound) setOpenMenu(bar, '');
-      });
-    }
-
-    function bindScrubber(el) {
-      if (!el) return;
-      el.addEventListener('pointerdown', e => {
-        if (S.scrubbing || S.localeLoading) return;
-        e.stopPropagation();
-        e.preventDefault();
-        const startX = e.clientX;
-        let dragged = false;
-        const toTime = cx => clamp((cx - el.getBoundingClientRect().left) / Math.max(1, el.getBoundingClientRect().width)) * V.duration;
-        const gesture = fn.beginScrub(toTime(e.clientX));
-        el.setPointerCapture?.(e.pointerId);
-        const listeners = new AbortController(), options = { signal: listeners.signal };
-        const up = () => {
-          listeners.abort();
-          if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-          fn.endScrub(S.now, gesture);
-        };
-        const onEnd = ev => { if (ev.pointerId === e.pointerId) up(); };
-        addEventListener('pointermove', ev => {
-          if (ev.pointerId !== e.pointerId || (!dragged && Math.abs(ev.clientX - startX) < 3)) return;
-          dragged = true;
-          fn.previewScrub(toTime(ev.clientX), gesture);
-        }, options);
-        addEventListener('pointerup', onEnd, options);
-        addEventListener('pointercancel', onEnd, options);
-        addEventListener('blur', up, options);
-        document.addEventListener('visibilitychange', () => { if (document.hidden) up(); }, options);
       });
     }
 
@@ -533,33 +361,18 @@
     }
 
     function buildUI(uiCfg) {
-      const bar = ui.bar, track = bar.querySelector('.track');
-      ui.track = track;
-      track.setAttribute('aria-valuemax', String(V.duration));
-      track.onkeydown = e => {
-        if (e.ctrlKey || e.metaKey || e.altKey) return;
-        const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
-        if (direction) fn.seekDeltaShortcut(direction * (e.shiftKey ? 1 : 5));
-        else if (e.key === 'Home' || e.key === 'End') fn.seek(e.key === 'Home' ? 0 : V.duration, true);
-        else return;
-        e.preventDefault();
-      };
+      const bar = ui.bar;
+      mountProgress(bar, uiCfg);
       ui.play = bar.querySelector('[data-act=play]');
-      ui.fill = bar.querySelector('.fill');
-      ui.thumb = bar.querySelector('.thumb');
-      ui.time = bar.querySelector('.time');
       ui.rate = bar.querySelector('[data-act=rate]');
       ui.subs = bar.querySelector('[data-act=subs]');
       ui.subsMenu = bar.querySelector('.subs-menu');
-      ui.mute = bar.querySelector('[data-act=mute]');
+      sound.mountMute(bar);
       ui.toPpt = bar.querySelector('[data-act=to-ppt]');
       ui.webfull = bar.querySelector('[data-act=webfull]');
       ui.full = bar.querySelector('[data-act=full]');
 
       ui.play.onclick = () => (S.playing ? V.player.playback.pause() : V.player.playback.play());
-      mountTrackMarks(track, uiCfg);
-      bindScrubber(track);
-      bindTrackHoverHint(track);
       buildChapters(bar);
       buildRateMenu(bar, uiCfg);
       buildLangMenu(bar);
@@ -571,15 +384,6 @@
       syncRateBtnUI();
       syncSubsBtnUI();
       syncSoundMenuUI();
-      bindVolumeWheel(ui.mute);
-      ui.mute.onclick = e => {
-        e.stopPropagation();
-        if (S.audioRt && S.audioRt.consumeRecentUnlock && S.audioRt.consumeRecentUnlock()) {
-          flashOsd(uiText('osdVol', { pct: Math.round(S.audioRt.getState(S.now).volume * 100) }));
-          return;
-        }
-        setOpenMenu(bar, bar.dataset.menu === 'sound' ? '' : 'sound');
-      };
       if (ui.toPpt) ui.toPpt.onclick = e => { e.stopPropagation(); V.player.presentation.setMode('ppt'); };
       addOfflinePackDownload(bar, uiCfg);
       if (ui.webfull) ui.webfull.onclick = () => fn.setWebFull(!S.webFull);
@@ -587,45 +391,101 @@
       if (fn.stageInput('shortcuts')) fn.bindKeyboard(bar);
     }
 
-    function syncProgressUI() {
-      const pct = clamp(S.now / V.duration) * 100 + '%';
-      if (ui.lastProgress !== pct) {
-        ui.fill.style.width = pct;
-        if (ui.thumb) ui.thumb.style.left = pct;
-        ui.lastProgress = pct;
-      }
-      const seconds = Math.min(V.duration, Math.round(S.now));
-      if (ui.track && ui.lastTrackTime !== seconds) {
-        ui.track.setAttribute('aria-valuenow', String(seconds));
-        ui.track.setAttribute('aria-valuetext', fmtTime(S.now));
-        ui.lastTrackTime = seconds;
-      }
-    }
-
     function updateUI() {
       if (V.pptMode && S.pptRt) { S.pptRt.syncUI(); return; }
-      if (!ui.fill) return;
-      syncProgressUI();
-      const time = fmtTime(S.now) + ' / ' + fmtTime(V.duration);
-      if (!ui.time.dataset.copied && ui.time.textContent !== time) ui.time.textContent = time;
-      const curCh = fn.activeChapterAt(S.now), idx = curCh ? curCh.index : V.scenes.indexOf(S.current);
-      const title = curCh ? curCh.title : (S.current && S.current.title);
-      const chapter = title ? `${String(idx + 1).padStart(2, '0')} ${title}` : '';
-      if (ui.chapLabel && ui.chapLabel.textContent !== chapter) ui.chapLabel.textContent = chapter;
+      if (!ui.play) return;
+      syncProgress();
       syncPlayBtnUI();
-      if (ui.chapItems && ui.lastChapter !== idx) {
-        ui.chapItems.forEach((it, i) => toggle(it, 'on', i === idx));
-        ui.lastChapter = idx;
-      }
       V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
     }
 
+    function syncStaticBarLabels(bar, cfg) {
+      const home = bar.querySelector('.ctrl-home');
+      if (home) {
+        home.href = cfg.homeUrl || '';
+        const ht = cfg.homeLabel || uiText('home');
+        home.title = ht;
+        home.setAttribute('aria-label', ht);
+      }
+      const chapTrig = bar.querySelector('.chap-trigger');
+      if (chapTrig) chapTrig.title = uiText('chapTrigger');
+      const chapHd = bar.querySelector('.chap-menu-hd');
+      if (chapHd) chapHd.textContent = uiText('chapHeader');
+      if (ui.toPpt) {
+        const pt = uiText('switchToPpt');
+        ui.toPpt.title = pt;
+        ui.toPpt.setAttribute('aria-label', pt);
+      }
+    }
+
+    function refreshDownloads(bar, cfg, uiCfg) {
+      ui.stopDownloadSync?.();
+      for (const el of bar.querySelectorAll('.ctrl-pptx-download,.pptx-wrap,.ctrl-offline-download')) el.remove();
+      if (V.pptMode) addPptxDownload(bar, cfg, uiCfg);
+      addOfflinePackDownload(bar, uiCfg);
+    }
+
+    function refreshActionLabels() {
+      for (const c of V.controls) {
+        if (!c._el || !c.labelKey) continue;
+        const label = fn.controlLabel(c);
+        c._el.title = label;
+        c._el.setAttribute('aria-label', label);
+        if (!c.icon && !c.render) c._el.textContent = label;
+      }
+    }
+
+    function refreshLocalizedChrome(cfg, uiCfg) {
+      mountHudTicks(uiCfg);
+      if (ui.retry) ui.retry.textContent = uiText('retryPlayback');
+      syncBufferingText();
+      if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
+      if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
+      syncStartHint(cfg);
+      if (RECORD) return;
+      const bar = ui.bar;
+      if (!bar) return;
+      refreshDownloads(bar, cfg, uiCfg);
+      refreshActionLabels();
+      buildLangMenu(bar);
+      if (V.pptMode && S.pptRt) {
+        S.pptRt.refreshChrome(cfg, uiCfg);
+        syncSubsBtnUI();
+        fn.syncFullUI();
+        return;
+      }
+      syncStaticBarLabels(bar, cfg);
+      refreshProgress(uiCfg);
+      buildRateMenu(bar, uiCfg);
+      buildChapters(bar);
+      buildSoundMenu(bar);
+      buildSubsMenu();
+      syncRateBtnUI();
+      syncSubsBtnUI();
+      fn.syncFullUI();
+    }
+
+    function observeChrome(player) {
+      // 与宿主使用同一个提交后的快照。等待、取消或回滚时，不能用尚未生效的语言重建菜单。
+      let lang = player.locale.getSnapshot().code;
+      return player.locale.subscribe(({ code, pending }) => {
+        if (pending || code === lang) return;
+        lang = code;
+        const cfg = V.getCfg();
+        refreshLocalizedChrome(cfg, getUiCfg(cfg));
+      });
+    }
+
+    function syncSpeed() {
+      syncRateBtnUI();
+      syncRateMenuSelection();
+    }
+
     Object.assign(fn, {
-      renderCustomControls, addPptxDownload, addOfflinePackDownload, buildControlsBar, syncStartHint,
-      syncBufferingText, scheduleUiHide, flashUi, flashOsd, syncSoundMenuUI, stepVolumeBy, bindVolumeWheel,
-      positionSoundMenu, setOpenMenu, syncRateMenuSelection, syncRateBtnUI, mountHudTicks, mountTrackMarks,
-      buildChapters, buildRateMenu, buildLangMenu, buildSoundMenu, bindMenuAutoClose, bindScrubber, syncPlayBtnUI,
-      syncSubsBtnUI, buildSubsMenu, buildSubsMenuSelection, buildPptUI, buildUI, updateUI,
+      renderCustomControls, observeChrome, buildControlsBar, syncStartHint,
+      syncBufferingText, scheduleUiHide, flashUi, flashOsd, syncSoundMenuUI, stepVolumeBy,
+      positionSoundMenu, setOpenMenu, syncSpeed, bindScrubber, mountHudTicks,
+      bindMenuAutoClose, isVolumeRange, syncSubsBtnUI, buildSubsMenuSelection, buildPptUI, buildUI, updateUI,
     });
   };
 })(globalThis.V = globalThis.V || {});

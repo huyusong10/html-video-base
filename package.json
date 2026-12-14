@@ -1,6 +1,6 @@
 {
   "name": "html-video-base",
-  "version": "2.13.0",
+  "version": "2.14.0",
   "type": "module",
   "description": "Minimal, universal, extensible pure-function timeline HTML video framework & multi-TTS rendering toolchain",
   "license": "MIT",
@@ -59,6 +59,7 @@
   "scripts": {
     "assemble": "node tools/assemble-engine.mjs",
     "lint:cc": "node tools/check-complexity.mjs",
+    "check:health": "node tools/check-health.mjs --baseline tools/health-baseline.json",
     "test:unit": "node --test tests/unit/*.test.mjs",
     "test:pipeline": "node --test --test-concurrency=3 tests/pipeline/*.test.mjs",
     "test:browser:fast": "node --test --test-concurrency=3 tests/browser/host-embedding.test.mjs tests/browser/sandbox-embedding.test.mjs tests/browser/player-host.test.mjs tests/browser/player-core.test.mjs",

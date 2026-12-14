@@ -4,9 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg, localizeMediaRel, isMainModule } from './lib/paths.mjs';
-import { launchChromium } from './lib/browser.mjs';
+import { withVideoBrowser, loadRecordPage, captureLayout } from './lib/record-page.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
-import { startEphemeralVideoServer } from './lib/http-static.mjs';
 
 function clampInScene(sc, rawT) {
   const maxT = Math.max(sc.start, sc.start + sc.duration - 0.02);
@@ -269,7 +268,7 @@ function isOptionalAuditResponse(urlStr, optSuffixes) {
   return optSuffixes.some(sfx => pathname.endsWith(sfx));
 }
 
-async function auditSingleVideo(browser, port, id, opts) {
+async function auditSingleVideo(browser, origin, id, opts) {
   const { lang = '', screenshotDir = '' } = opts;
   const { sandbox } = loadVideoSandbox(ROOT, id, { ignoreBaked: false, requireTimings: false, lang });
   const V = sandbox.V;
@@ -291,9 +290,7 @@ async function auditSingleVideo(browser, port, id, opts) {
     }
   });
 
-  const q = lang ? `?record=1&lang=${encodeURIComponent(lang)}` : '?record=1';
-  await page.goto(`http://127.0.0.1:${port}/${encodeURIComponent(id)}/${q}`, { waitUntil: 'networkidle' });
-  await page.waitForFunction(() => window.__video && window.V && window.V.seekToAsync, null, { timeout: 15000 });
+  await loadRecordPage(page, origin, id, lang, captureLayout(V), cfg.fps || 30);
 
   for (const sel of await page.evaluate(IN_PAGE_CSS_AUDIT)) {
     vErrors.push(`Forbidden infinite CSS animation on "${sel}"`);
@@ -328,22 +325,17 @@ export async function auditVideos(videoIds, { strict = false, lang = '', screens
   const targets = videoIds && videoIds.length ? videoIds : listVideoIds();
   if (!targets.length) return { errors: 0, warnings: 0, screenshots: [] };
 
-  const { srv, port } = await startEphemeralVideoServer();
-  let browser;
   let totalErrors = 0, totalWarnings = 0;
   const allShots = [];
-  try {
-    browser = await launchChromium(ROOT, { headless: true, webgl: true });
+  await withVideoBrowser(async ({ browser, server }) => {
     for (const id of targets) {
-      const res = await auditSingleVideo(browser, port, id, { lang, screenshotDir });
+      const res = await auditSingleVideo(browser, server.origin, id, { lang, screenshotDir });
       const { errCount, warnCount, screenshots } = reportAuditResult(id, res, strict);
       totalErrors += errCount;
       totalWarnings += warnCount;
       allShots.push(...screenshots);
     }
-  } finally {
-    try { await browser?.close(); } finally { srv.close(); }
-  }
+  });
   return { errors: totalErrors, warnings: totalWarnings, screenshots: allShots };
 }
 

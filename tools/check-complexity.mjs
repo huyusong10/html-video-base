@@ -3,10 +3,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { parse } from 'acorn';
+import { isMainModule, PKG_ROOT, resolvePython } from './lib/paths.mjs';
 
-const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// lint:cc 和健康度报告共用 CONTRIBUTING.md 约定的生产、测试上限。
+export const CC_LIMITS = { production: 14, tests: 20 };
 const SKIP_DIRS = new Set(['node_modules', '.git', '.runtime', 'vendor', '__pycache__', 'dist']);
 const FN_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression']);
 const SIMPLE_BRANCH_TYPES = new Set([
@@ -42,10 +43,10 @@ function parseSourceRoot(args) {
 
 function parseCliOpts(args) {
   const hasMax = args.includes('--max');
-  const maxDefault = parseNumFlag(args, '--max', 14);
+  const maxDefault = parseNumFlag(args, '--max', CC_LIMITS.production);
   const testMax = args.includes('--test-max')
-    ? parseNumFlag(args, '--test-max', 20)
-    : (hasMax ? maxDefault : 20);
+    ? parseNumFlag(args, '--test-max', CC_LIMITS.tests)
+    : (hasMax ? maxDefault : CC_LIMITS.tests);
   return { maxDefault, testMax, sourceRoot: parseSourceRoot(args) };
 }
 
@@ -63,7 +64,7 @@ function collectSourceFiles(dir, out = []) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) collectSourceFiles(full, out);
-    else if (/\.(m?js|py)$/.test(entry.name) && !shouldSkipFile(full)) out.push(full);
+    else if (entry.isFile() && /\.(m?js|py)$/.test(entry.name) && !shouldSkipFile(full)) out.push(full);
   }
   return out;
 }
@@ -143,123 +144,97 @@ function nodeBranchCost(node) {
   return 0;
 }
 
-function countScopeCc(fnNode) {
+const NESTED_BLOCKS = new Set([
+  'IfStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement',
+  'DoWhileStatement', 'SwitchStatement', 'TryStatement',
+]);
+
+function measureFlow(fnNode) {
   let cc = 1;
-  const stack = [];
-  for (const param of fnNode.params || []) stack.push(param);
-  if (fnNode.body) stack.push(fnNode.body);
+  let nesting = 0;
+  const stack = [...fnNode.params, fnNode.body].map(node => ({ node, depth: 0 }));
   while (stack.length > 0) {
-    const node = stack.pop();
+    const { node, depth } = stack.pop();
     if (FN_TYPES.has(node.type)) continue;
     cc += nodeBranchCost(node);
-    for (const child of collectChildNodes(node)) stack.push(child);
+    const next = depth + Number(NESTED_BLOCKS.has(node.type));
+    nesting = Math.max(nesting, next);
+    for (const child of collectChildNodes(node)) {
+      // 同一条 else if 链上的条件平级，分支数仍按原有门禁逐个累计。
+      const chained = node.type === 'IfStatement' && child === node.alternate && child.type === 'IfStatement';
+      stack.push({ node: child, depth: chained ? depth : next });
+    }
   }
-  return cc;
+  return { cc, nesting };
 }
 
-function collectAllFunctions(ast) {
-  const fns = [];
+export function* walkJs(ast) {
   const stack = [{ node: ast, parent: null }];
   while (stack.length > 0) {
-    const { node, parent } = stack.pop();
-    if (FN_TYPES.has(node.type)) fns.push({ node, parent });
-    for (const child of collectChildNodes(node)) stack.push({ node: child, parent: node });
+    const entry = stack.pop();
+    yield entry;
+    for (const child of collectChildNodes(entry.node)) stack.push({ node: child, parent: entry.node });
   }
-  return fns;
 }
 
 function analyzeJsFile(filePath) {
   const src = fs.readFileSync(filePath, 'utf8');
   const ast = parseJsAst(src, filePath);
-  return collectAllFunctions(ast).map(({ node, parent }) => ({
-    file: filePath,
-    name: resolveFnName(node, parent),
-    line: node.loc?.start?.line || 1,
-    cc: countScopeCc(node),
-  }));
-}
-
-const PY_AST_SCRIPT = `
-import ast, json, sys
-
-BRANCH_TYPES = (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)
-
-def node_branch_cost(node):
-    if isinstance(node, BRANCH_TYPES):
-        return 1
-    if hasattr(ast, 'MatchCase') and isinstance(node, ast.MatchCase):
-        return 1
-    if isinstance(node, ast.BoolOp):
-        return len(node.values) - 1
-    if isinstance(node, ast.comprehension):
-        return 1 + len(node.ifs)
-    return 0
-
-def count_scope_cc(root):
-    cc = 1
-    stack = list(ast.iter_child_nodes(root))
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        cc += node_branch_cost(node)
-        stack.extend(ast.iter_child_nodes(node))
-    return cc
-
-out = []
-for fp in sys.argv[1:]:
-    with open(fp, encoding='utf-8') as f:
-        tree = ast.parse(f.read(), filename=fp)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out.append({'file': fp, 'name': node.name, 'line': node.lineno, 'cc': count_scope_cc(node)})
-print(json.dumps(out))
-`;
-
-function findPythonBin() {
-  for (const bin of [process.env.PYTHON_BIN, 'python', 'python3'].filter(Boolean)) {
-    const r = spawnSync(bin, ['--version'], { encoding: 'utf8' });
-    if (r.status === 0) return bin;
+  const functions = [];
+  for (const { node, parent } of walkJs(ast)) {
+    if (!FN_TYPES.has(node.type)) continue;
+    functions.push({ node, name: resolveFnName(node, parent), line: node.loc.start.line, ...measureFlow(node) });
   }
-  return null;
+  const lines = src ? src.split(/\r?\n/).length - Number(src.endsWith('\n')) : 0;
+  return { file: filePath, lines, ast, functions };
 }
 
 function analyzePyFiles(pyFiles) {
   if (!pyFiles.length) return [];
-  const py = findPythonBin();
-  if (!py) throw new Error('Python interpreter required to check .py cyclomatic complexity.');
-  const r = spawnSync(py, ['-c', PY_AST_SCRIPT, ...pyFiles], { encoding: 'utf8' });
+  const script = path.join(PKG_ROOT, 'tools/lib/source-metrics.py');
+  const r = spawnSync(resolvePython(PKG_ROOT), [script, ...pyFiles], { encoding: 'utf8' });
+  if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`Python AST check failed: ${r.stderr}`);
   return JSON.parse(r.stdout);
 }
 
-function isTestFile(filePath, sourceRoot) {
-  const rel = path.relative(sourceRoot, filePath).replace(/\\/g, '/');
-  return rel.startsWith('tests/');
-}
-
-const { maxDefault, testMax, sourceRoot } = parseCliOpts(process.argv.slice(2));
-const allFiles = collectSourceFiles(sourceRoot);
-const jsFiles = allFiles.filter(f => /\.(m?js)$/.test(f));
-const pyFiles = allFiles.filter(f => f.endsWith('.py'));
-
-const records = [
-  ...jsFiles.flatMap(analyzeJsFile),
-  ...analyzePyFiles(pyFiles),
-];
-
-const violations = records
-  .map(r => ({ ...r, limit: isTestFile(r.file, sourceRoot) ? testMax : maxDefault }))
-  .filter(r => r.cc > r.limit)
-  .sort((a, b) => b.cc - a.cc);
-const peak = records.reduce((m, r) => (r.cc > m ? r.cc : m), 0);
-
-if (violations.length > 0) {
-  console.error(`❌ Cyclomatic complexity check FAILED (${violations.length} function(s) exceeded limit):`);
-  for (const v of violations) {
-    console.error(`  [CC=${v.cc} > ${v.limit}] ${path.relative(sourceRoot, v.file)}:${v.line} -> ${v.name}`);
+// 逐文件交给调用方，避免在全仓统计时同时持有所有 JS 语法树。
+export function* scanSources(sourceRoot) {
+  const pyFiles = [];
+  for (const file of collectSourceFiles(sourceRoot).sort()) {
+    if (file.endsWith('.py')) pyFiles.push(file);
+    else yield analyzeJsFile(file);
   }
-  process.exit(1);
+  yield* analyzePyFiles(pyFiles);
 }
 
-console.log(`✅ Cyclomatic complexity check PASSED: ${records.length} functions across ${allFiles.length} files (peak CC=${peak}, prod<=${maxDefault}, tests<=${testMax}).`);
+export function sourceGroup(filePath, sourceRoot) {
+  const rel = path.relative(sourceRoot, filePath).replace(/\\/g, '/');
+  return rel.startsWith('tests/') ? 'tests' : 'production';
+}
+
+function main() {
+  const { maxDefault, testMax, sourceRoot } = parseCliOpts(process.argv.slice(2));
+  const violations = [];
+  let files = 0, count = 0, peak = 0;
+  for (const { file, functions } of scanSources(sourceRoot)) {
+    files++;
+    const limit = sourceGroup(file, sourceRoot) === 'tests' ? testMax : maxDefault;
+    for (const { name, line, cc } of functions) {
+      count++;
+      peak = Math.max(peak, cc);
+      if (cc > limit) violations.push({ file, name, line, cc, limit });
+    }
+  }
+  if (violations.length > 0) {
+    console.error(`❌ Cyclomatic complexity check FAILED (${violations.length} function(s) exceeded limit):`);
+    for (const v of violations.sort((a, b) => b.cc - a.cc)) {
+      console.error(`  [CC=${v.cc} > ${v.limit}] ${path.relative(sourceRoot, v.file)}:${v.line} -> ${v.name}`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`✅ Cyclomatic complexity check PASSED: ${count} functions across ${files} files (peak CC=${peak}, prod<=${maxDefault}, tests<=${testMax}).`);
+}
+
+if (isMainModule(import.meta.url)) main();

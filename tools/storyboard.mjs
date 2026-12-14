@@ -4,9 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT, listVideoIds, loadVideoSandbox, getSandboxCfg, isMainModule } from './lib/paths.mjs';
-import { launchChromium } from './lib/browser.mjs';
+import { withVideoBrowser, loadRecordPage, captureLayout } from './lib/record-page.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
-import { startEphemeralVideoServer } from './lib/http-static.mjs';
 
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -155,16 +154,9 @@ async function runStoryboardCli() {
   const H = cfg.height || 1080;
   const scenes = sandbox.V.scenes || [];
 
-  const { srv, port } = await startEphemeralVideoServer();
-  const browser = await launchChromium(ROOT, { headless: true, webgl: true });
-
-  try {
+  await withVideoBrowser(async ({ browser, server }) => {
     const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
-    const langQuery = args.lang ? `&lang=${encodeURIComponent(args.lang)}` : '';
-    await page.goto(`http://127.0.0.1:${port}/${encodeURIComponent(args.videoId)}/?record=1&nosubs=1${langQuery}`, { waitUntil: 'networkidle' });
-    await page.waitForFunction(() => window.__video && window.V && window.V.seekToAsync, null, { timeout: 15000 });
-    await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
-
+    await loadRecordPage(page, server.origin, args.videoId, args.lang, captureLayout(sandbox.V), cfg.fps || 30, { nosubs: '1' });
     const cards = [];
     for (let si = 0; si < scenes.length; si++) {
       cards.push(...(await captureSceneCards(page, scenes[si], si, args.perCue)));
@@ -186,10 +178,7 @@ async function runStoryboardCli() {
     fs.writeFileSync(args.outHtml, html, 'utf8');
     console.log(`✅ Storyboard written (${cards.length} shots): ${args.outHtml}`);
     if (args.wantPdf) await exportPdfCopy(browser, args.outHtml);
-  } finally {
-    await browser.close();
-    srv.close();
-  }
+  });
 }
 
 if (isMainModule(import.meta.url)) await runStoryboardCli();

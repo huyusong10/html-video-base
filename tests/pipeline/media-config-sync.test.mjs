@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { PKG_ROOT, resolvePython, isBgmDisabledCfg, isBgmUnbakedCfg, resolveBgmPlan } from '../../tools/lib/paths.mjs';
 
-function createAudioHarness() {
+function createAudioHarness(overrides = {}) {
   const createdEls = [];
   class MockAudio {
     constructor(src) {
@@ -53,6 +53,7 @@ function createAudioHarness() {
     onLoadState: () => {},
     onBgmUnavailable: () => {},
     onEnded: () => {},
+    ...overrides,
   });
   return { audio, createdEls, V: sandbox.V };
 }
@@ -121,4 +122,27 @@ test('resolveBgmPlan, 11-audio.js and mix.py agree on BGM disable, unbaked and f
       if (tc.expectedVol !== undefined) assert.equal(pyRes.volume, tc.expectedVol, `${tc.name}: mix.py vol`);
     }
   }
+});
+
+test('web volume stays bounded, stale playback promises cannot block a replacement track', async () => {
+  const { audio, createdEls, V } = createAudioHarness({ isPlaying: () => true });
+  const cfg = { audioSrc: 'first.wav', bgm: { src: 'music.wav', bake: false, volume: 1.5 } };
+  const { resolveRawBgmVol } = await import('../../tools/lib/media-config.mjs');
+  assert.equal(resolveRawBgmVol(cfg),1.5);
+  V.duration = 1;
+  audio.reloadTracks(cfg);
+  const [voice,music] = createdEls;
+  assert.equal(music.volume,1);
+  const rejects = [];
+  for (const el of [voice,music]) el.play = () => new Promise((_,reject) => rejects.push(reject));
+  audio.startPlayback();
+  assert.equal(rejects.length,2);
+  audio.reloadTracks({audioSrc:'second.wav',bgm:false});
+  for (const reject of rejects) reject(Object.assign(new Error('expired'),{name:'NotAllowedError'}));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(audio.getState(0).audioBlocked,false);
+  audio.setVolume(0.6);
+  audio.setVolume(0);
+  audio.setMuted(false);
+  assert.equal(audio.getState(0).volume,0.6);
 });

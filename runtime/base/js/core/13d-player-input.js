@@ -150,8 +150,8 @@
         B: toggleBgmShortcut,
         ArrowUp: e => { e.preventDefault(); fn.stepVolumeBy(0.05, true); },
         ArrowDown: e => { e.preventDefault(); fn.stepVolumeBy(-0.05, true); },
-        ArrowRight: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
-        ArrowLeft: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
+        ArrowRight: e => { if (!fn.isVolumeRange(e.target)) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
+        ArrowLeft: e => { if (!fn.isVolumeRange(e.target)) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
       };
       document.addEventListener('keydown', e => {
         if (e.defaultPrevented) return;
@@ -347,7 +347,7 @@
       bar?.addEventListener('focusin', wakeOnKeyboard);
       bar?.addEventListener('keydown', e => {
         if (e.defaultPrevented || e.key === 'Enter' || e.code === 'Space' ||
-            e.target === ui.volRange || isEditableTarget(e.target)) wakeOnKeyboard(e);
+            fn.isVolumeRange(e.target) || isEditableTarget(e.target)) wakeOnKeyboard(e);
       });
       wakeOnFocus();
       if (!V.pptMode && stageInput('stageClick')) {

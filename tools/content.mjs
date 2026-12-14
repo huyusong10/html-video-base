@@ -1,3 +1,4 @@
+import { captureLayout } from './lib/record-page.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parse } from 'acorn';
@@ -80,7 +81,7 @@ export function readVideoMetadata({ projectRoot = ROOT, id, lang = '', includeLi
   return { id, config, title: config.title || id, subtitle: config.subtitle || config.description || '',
     description: config.description || config.subtitle || '', duration: V.duration,
     width: config.width || 1920, height: config.height || 1080, fps: config.fps || 30, ppt: Boolean(config.ppt),
-    layout: { source }, scenes, assetReferences: assets };
+    layout: { source }, timeline: captureLayout(V), diagnostics: sandbox.diagnostics, scenes, assetReferences: assets };
 }
 
 export function readVideoCatalog({ projectRoot = ROOT, ids, lang = '', ...options } = {}) {

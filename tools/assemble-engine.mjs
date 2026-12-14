@@ -1,4 +1,6 @@
 // 将 runtime/base/js/core/*.js 与 src/*.js 组装为单文件入口 engine.js 与 frame-client.js（零外部构建依赖）
+import { createMediaPolicy } from '../runtime/base/js/src/media-policy.mjs';
+import { appendSceneSubtitleCues, readSubtitleCues } from '../runtime/base/js/src/subtitle-cues.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +24,11 @@ const engineEmbeddingBlock = [
   'const V = root.V = root.V || {};',
   `Object.defineProperty(V, 'VERSION', { value: ${JSON.stringify(PKG_VERSION)}, enumerable: true, configurable: true });`,
   '(V._rt = V._rt || {}).embedding = createEmbeddingPolicy(root);',
+  createMediaPolicy.toString(),
+  appendSceneSubtitleCues.toString(),
+  readSubtitleCues.toString(),
+  'V._rt.media = createMediaPolicy();',
+  'V._rt.readSubtitleCues = readSubtitleCues;',
   '})(globalThis);',
 ].join('\n');
 

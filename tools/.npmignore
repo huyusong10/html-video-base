@@ -1,2 +1,4 @@
 **/__pycache__/
 **/*.pyc
+check-health.mjs
+health-baseline.json

@@ -1,3 +1,4 @@
+import { mediaPath } from './build-files.mjs';
 // 无头 Node VM 沙箱：零浏览器依赖加载课程脚本、计算时间轴与探测语义断锚
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -124,6 +125,7 @@ function createSandboxContext(ignoreBaked, lang) {
   };
   const sandbox = {
     window: {},
+    diagnostics: [],
     console,
     document: mockDoc,
     V: {
@@ -145,13 +147,15 @@ function loadPreConfigHtmlScripts(videoDir, sandbox) {
   const indexHtmlPath = path.join(videoDir, 'index.html');
   if (!fs.existsSync(indexHtmlPath)) return;
   const htmlTxt = fs.readFileSync(indexHtmlPath, 'utf8');
+  const lang = htmlTxt.match(/<html\b[^>]*\blang=["']([^"']+)/i)?.[1];
+  if (lang) sandbox.document.documentElement.setAttribute('lang', lang);
   for (const m of htmlTxt.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
     const src = m[1];
     if (src.includes('video.config.js')) break;
     if (src.includes('base/js/engine.js') || src.includes('base/js/gl.js')) continue;
     const prePath = path.resolve(videoDir, src);
     if (fs.existsSync(prePath)) {
-      try { vm.runInContext(fs.readFileSync(prePath, 'utf8'), sandbox, { filename: src }); } catch {}
+      try { vm.runInContext(fs.readFileSync(prePath, 'utf8'), sandbox, { filename: src }); } catch (e) { sandbox.diagnostics.push({ script: src, error: e.message }); }
     }
   }
 }
@@ -166,6 +170,13 @@ function loadLocaleScriptIfPresent(videoDir, sandbox, lang) {
 
 function resolveSceneScriptList(videoDir, cfg) {
   if (Array.isArray(cfg && cfg.sceneScripts) && cfg.sceneScripts.length) return cfg.sceneScripts;
+  const entry = path.join(videoDir, 'index.html');
+  if (fs.existsSync(entry) && fs.existsSync(path.join(videoDir, 'video.config.js'))) {
+    const html = fs.readFileSync(entry, 'utf8').split(/<script\b[^>]*src=["'](?:\.\/)?video\.config\.js[^>]*>/i)[1] || '';
+    const scripts = [...html.matchAll(/<script\b[^>]*src=["']([^"'?#]+)/gi)].map(m => m[1]);
+    const linked = scripts.filter(rel => /^(?:\.\/)?(?:js\/.*|scenes?)\.js$/i.test(rel));
+    if (linked.length) return linked;
+  }
   const jsDir = path.join(videoDir, 'js');
   if (!fs.existsSync(jsDir)) return [];
   return fs.readdirSync(jsDir).filter(f => f.endsWith('.js')).sort().map(f => `js/${f}`);
@@ -187,6 +198,7 @@ function loadOptionalTimings(sandbox, timingsPath, timingsRel, videoId, requireT
     return true;
   } catch (err) {
     if (requireTimings) throw err;
+    sandbox.diagnostics.push({ script: timingsRel, error: err.message });
     return false;
   }
 }
@@ -215,13 +227,15 @@ export function loadVideoSandbox(root, videoId, { ignoreBaked = false, requireTi
 
   const effCfg = getSandboxCfg(sandbox.V);
   const { timingsRel, audioRel, bgmRel } = resolveLangMediaPaths(effCfg, lang);
-  const timingsPath = path.join(videoDir, timingsRel);
+  const timingsPath = mediaPath(path.join(videoDir, timingsRel));
   const loadedTimings = loadOptionalTimings(sandbox, timingsPath, timingsRel, videoId, requireTimings);
   if (!loadedTimings && sandbox.V.voice && sandbox.V.isVoiceLocaleMatch && !sandbox.V.isVoiceLocaleMatch(sandbox.V.voice)) {
     sandbox.V.voice = null;
   }
 
-  for (const rel of resolveSceneScriptList(videoDir, effCfg)) {
+  const scripts = resolveSceneScriptList(videoDir, effCfg);
+  checkScriptOrder(videoDir, scripts, sandbox.diagnostics);
+  for (const rel of scripts) {
     const full = path.join(videoDir, rel);
     const before = sandbox.V.scenes.length;
     vm.runInContext(fs.readFileSync(full, 'utf8'), sandbox, { filename: `videos/${videoId}/${rel}` });
@@ -236,9 +250,22 @@ export function loadVideoSandbox(root, videoId, { ignoreBaked = false, requireTi
   return { sandbox, videoDir, timingsPath, timingsRel, audioRel, bgmRel };
 }
 
-function safeCall(fn, thisArg, ...args) {
+function checkScriptOrder(videoDir, scripts, diagnostics) {
+  const entry = path.join(videoDir, 'index.html');
+  if (!fs.existsSync(entry)) return;
+  const tags = fs.readFileSync(entry, 'utf8').matchAll(/<script\b[^>]*\bsrc=["']([^"'?#]+)/gi);
+  const linked = [...tags].map(m => m[1].replace(/^\.\//, '')).filter(src => scripts.includes(src));
+  if (linked.length && JSON.stringify(linked) !== JSON.stringify(scripts)) {
+    diagnostics.push({ script: entry, declared: [...scripts], linked, error: 'Static scripts differ from sceneScripts' });
+  }
+}
+
+function safeCall(diagnostics, si, thisArg, name, ...args) {
+  const fn = thisArg[name];
   if (typeof fn !== 'function') return;
-  try { fn.apply(thisArg, args); } catch {}
+  try { fn.apply(thisArg, args); } catch (error) {
+    diagnostics.push({ script: thisArg._sourceScript, scene: si, callback: name, error: error.message });
+  }
 }
 
 function collectDryVideoClips(V, si, sceneStart, videoClipsOut) {
@@ -248,18 +275,19 @@ function collectDryVideoClips(V, si, sceneStart, videoClipsOut) {
   }
 }
 
-function dryRunSingleScene(V, sc, si, videoClipsOut) {
+function dryRunSingleScene(V, sc, si, videoClipsOut, diagnostics) {
+  const call = safeCall.bind(null, diagnostics, si, sc);
   V._currentSceneIdx = si;
   const ctx = V.makeCtx ? V.makeCtx(sc, si) : { cue: () => 0, end: () => sc.duration, at: () => 0, dur: sc.duration, holdStart: () => 0.3 };
   sc.root = createMockElement('div');
   sc.ctx = ctx;
   if (V._videoClips) V._videoClips.clear();
-  safeCall(sc.build, sc, sc.root, ctx);
-  safeCall(sc.sfx, sc, ctx);
-  safeCall(sc.checkpoints, sc, ctx);
-  safeCall(sc.gl, sc, ctx);
-  for (const frac of [0, 0.5, 1]) safeCall(sc.update, sc, (sc.duration || 1) * frac, ctx);
-  for (const layer of (V.layers || [])) safeCall(sc[layer.prop || layer.id], sc, ctx, sc, si);
+  call('build', sc.root, ctx);
+  call('sfx', ctx);
+  call('checkpoints', ctx);
+  call('gl', ctx);
+  for (const frac of [0, 0.5, 1]) call('update', (sc.duration || 1) * frac, ctx);
+  for (const layer of (V.layers || [])) call(layer.prop || layer.id, ctx, sc, si);
   collectDryVideoClips(V, si, sc.start, videoClipsOut);
 }
 
@@ -268,7 +296,7 @@ export function probeSceneAnchors(sandbox, videoClipsOut = null) {
   V.__anchorErrors = [];
   V.__anchorErrorKeys = new Set();
   for (let si = 0; si < V.scenes.length; si++) {
-    dryRunSingleScene(V, V.scenes[si], si, videoClipsOut);
+    dryRunSingleScene(V, V.scenes[si], si, videoClipsOut, sandbox.diagnostics);
   }
   return V.__anchorErrors.map(e => `S${e.scene} (${e.title || 'untitled'}) L${e.lineIdx}: ${e.reason}`);
 }

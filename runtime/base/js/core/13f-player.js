@@ -2,7 +2,7 @@
 (function (V) {
   if (typeof location === 'undefined') return;
   const rt = V._rt;
-  const { clamp, h, syncVideoClip } = V.u;
+  const { clamp, syncVideoClip } = V.u;
   const { getUiCfg, fmtTime } = rt.ui;
 
   const params = new URLSearchParams(location.search);
@@ -23,19 +23,22 @@
   const ui = {};
   const sandboxState = { active: false, entering: false, autoExitOnLast: true, returnTime: null, el: null, txtEl: null, backEl: null };
   const S = {
-    stage: null, current: null, now: 0, prevRenderNow: 0, playing: false,
-    lastTs: 0, lastFrameTs: 0, ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
-    buffering: false, bufferingError: '', waitingAssets: false, audioStallSince: 0,
-    loadingProgress: null, loadingLabel: '', unsubFrameProgress: null,
+    stage: null, current: null, now: 0, playing: false,
+    ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
+    buffering: false, bufferingError: '', waitingAssets: false,
+    loadingProgress: null, loadingLabel: '',
     showSubs: !params.has('nosubs'), playbackRate: 1, loopScene: false,
-    lastSeekTarget: -1, lastSeekAt: 0, activeCueIdx: -1,
     webFull: false, savedFrameStyle: null, idleTimer: 0, osdTimer: 0,
     pointerInPlayer: false, lastPtrX: -9999, lastPtrY: -9999,
-    wipeState: { name: '', handler: null, dom: null }, cssImageDecodes: new Map(),
-    audioRt: null, pptRt: null, localeSwitch: Promise.resolve(), localeLoading: false, pendingLang: null,
+    cssImageDecodes: new Map(),
+    audioRt: null, pptRt: null, localeLoading: false, pendingLang: null,
     externalControls: false, playerReady: false, capabilities: null, downloads: null,
-    reservedBottom: 0, overlayBottom: 0, catalog: {}, lastScrubSeek: 0, scrubId: 0,
+    reservedBottom: 0, overlayBottom: 0, catalog: {},
   };
+  // 时间采样与手势去重只由播放器写入，语言和音轨通过命令提交结果。
+  let lastTs = 0, lastFrameTs = 0, prevRenderNow = 0, audioStallSince = 0;
+  let lastSeekTarget = -1, lastSeekAt = 0, lastScrubSeek = 0, scrubId = 0;
+  let unsubFrameProgress = null, unsubChrome = null;
   const fn = {};
   const uiText = (key, vars) => (V.uiStr ? V.uiStr(key, vars) : key);
   const changed = (...names) => { S.capabilities?.changed(...names); };
@@ -47,147 +50,49 @@
   rt.factories.createPlayerInput(ctx);
   rt.factories.createPlayerApi(ctx);
 
-  function ensurePptRuntime() {
-    if (S.pptRt || !rt.factories.createPptRuntime) return S.pptRt;
-    S.pptRt = rt.factories.createPptRuntime({
-      params,
-      renderAt: t => { S.ambientOffset = 0; render(t, 0); },
-      uiText,
-      makeCtrlIcon: rt.ui.makeCtrlIcon,
-      switchMode: () => V.player.presentation.setMode('interactive'),
-      stageInput: fn.stageInput,
-      selectChapter: fn.selectChapter,
-      renderCustomControls: fn.renderCustomControls,
-      setOpenMenu: fn.setOpenMenu,
-      toggleOsFull: fn.toggleOsFull,
-      fallbackWebFull: fn.fallbackWebFull,
-      exitWebFullIfActive: () => {
-        if (!fn.isOsFull() && S.webFull) { fn.setWebFull(false); return true; }
-        return false;
-      },
-      bindMenuAutoClose: fn.bindMenuAutoClose,
-    });
-    rt.pptRuntime = S.pptRt;
-    return S.pptRt;
-  }
-
-  function mountControls(viewport, cfg, uiCfg) {
-    if (V.pptMode) ensurePptRuntime();
-    document.body.prepend(viewport);
-    if (S.externalControls) return;
-    ui.bar = V.pptMode ? S.pptRt.buildControlsBar(cfg, uiCfg) : fn.buildControlsBar(cfg, uiCfg);
-    viewport.after(ui.bar);
-  }
-
-  V.mountStage = function () {
-    const cfg = V.getCfg();
-    if (!cfg.ppt) V.pptMode = false;
-    const uiCfg = getUiCfg(cfg);
-    const W = cfg.width || 1920, H = cfg.height || 1080;
-    V.stageWidth = W;
-    V.stageHeight = H;
-    if (!ptr.inside) { ptr.x = W / 2; ptr.y = H / 2; }
-    if (cfg.theme && !document.documentElement.dataset.theme) document.documentElement.dataset.theme = cfg.theme;
-    document.documentElement.style.setProperty('--stage-w', W + 'px');
-    document.documentElement.style.setProperty('--stage-h', H + 'px');
-    S.externalControls = params.get('controls') === 'external' || uiCfg.controlsMode === 'external';
-    document.body.classList.toggle('ctrl-external', S.externalControls);
-    document.body.classList.toggle('ctrl-overlay', !S.externalControls && uiCfg.controlsMode === 'overlay');
-    document.body.classList.toggle('ppt-mode', Boolean(V.pptMode));
-    if (document.getElementById('stage')) return;
-
-    const sbTxt = h('span', { class: 'v-sandbox-txt egg-ban-txt' }, uiText('sandboxActive'));
-    const sbBack = h('button', { class: 'v-sandbox-back egg-back-btn', 'data-interactive': '1', type: 'button' }, uiText('sandboxBack'));
-    const sbBar = h('div', { class: 'v-sandbox-bar egg-banner', 'data-interactive': '1' }, sbTxt, sbBack);
-    const osdEl = h('div', { id: 'osd', 'aria-live': 'polite' });
-    ui.bufferingText = h('span');
-    ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
-    ui.retry.onclick = retryPlaybackAssets;
-    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' },
-      ui.bufferingText, ui.retry,
-      h('span', { class: 'buf-progress', 'aria-hidden': 'true' }, h('i', { class: 'buf-progress-bar' })));
-    if (rt.loading) ui.buffering.classList.add('video-loading-panel');
-    sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
-
-    // #start-hint 统一为首屏及中途暂停共用的画面中央圆形播放/重播按钮
-    ui.startHint = h('div', { id: 'start-hint', role: 'button', tabindex: '0' });
-    fn.syncStartHint(cfg);
-    const vp = h('div', { id: 'viewport' },
-      h('div', { id: 'stage' },
-        h('canvas', { id: 'gl', width: String(W), height: String(H), class: V.gl ? '' : 'is-off' }),
-        h('div', { id: 'hud', 'data-interactive': '1', class: uiCfg.hud ? '' : 'is-off' }, h('div', { class: 'hud-track' }, h('i', { class: 'hud-bar' }))),
-        h('div', { id: 'subs', 'data-sub-pos': 'center' },
-          h('div', { class: 'sub-lead' }), h('span', { class: 'sub-speaker' }),
-          h('p', { class: 'sub-text' }, h('span', { class: 'ghost' }), h('span')), h('div', { class: 'sub-tail' })),
-        sbBar, h('div', { id: 'checkpoint-overlay' }), h('div', { id: 'wipe' }),
-        h('div', { id: 'safe-guide' }, h('div', { class: 'safe-action' }), h('div', { class: 'safe-sub' }, 'SUBTITLE SAFE ZONE'))),
-      osdEl, ui.buffering, ui.startHint);
-
-    mountControls(vp, cfg, uiCfg);
-  };
+  const { buildScene, stepPointerSmoothing, runTransition, updateHud } = rt.factories.createStage(ctx, t => {
+    S.ambientOffset = 0;
+    render(t, 0);
+  });
 
   function sceneAt(t) {
     for (const sc of V.scenes) if (t < sc.start + sc.duration) return sc;
     return V.scenes[V.scenes.length - 1];
   }
 
-  function enter(sc) {
-    if (S.current && S.current.root) S.current.root.remove();
-    rt.videoClips.clear();
-    rt.subtitlesRuntime?.resetSceneSubLayout?.();
+  function enter(sc, previousFrame) {
+    const previous = S.current, clips = rt.videoClips;
+    const restoreSubtitles = rt.subtitlesRuntime.resetSceneSubLayout();
     const si = V.scenes.indexOf(sc);
+    rt.videoClips = new Set();
     rt.currentSceneIdx = si;
-    sc.root = h('div', { class: 'scene ' + (sc.cls || '') });
-    sc.ctx = V.makeCtx(sc, si);
-    S.stage.appendChild(sc.root);
-    rt.inSceneBuild = true;
-    rt.inSceneUpdate = true;
     try {
-      sc.build(sc.root, sc.ctx);
-      if (V.localizeDom) V.localizeDom(sc.root, si);
-    } finally {
-      rt.inSceneBuild = false;
-      rt.inSceneUpdate = false;
+      buildScene(sc, si);
+      S.current = sc;
+      S.audioRt?.syncSceneVolume();
+      V.emit('onSceneEnter', { scene: sc, sceneIndex: si });
+    } catch (error) {
+      sc.root?.remove();
+      rt.videoClips = clips;
+      restoreSubtitles();
+      S.current = previous;
+      rt.currentSceneIdx = V.scenes.indexOf(previous);
+      if (previous && previousFrame) restoreSceneFrame(previous, previousFrame);
+      throw error;
     }
-    S.current = sc;
-    if (S.audioRt && S.audioRt.syncSceneVolume) S.audioRt.syncSceneVolume();
-    V.emit('onSceneEnter', { scene: sc, sceneIndex: si });
+    previous?.root?.remove();
   }
 
-  function findNearestCut() {
-    let near = 999, cutSc = null;
-    for (const sc of V.scenes) {
-      if (sc.start > 0 && Math.abs(S.now - sc.start) < Math.abs(near)) { near = S.now - sc.start; cutSc = sc; }
-    }
-    return { near, cutSc };
-  }
-
-  function resolveCutDur(cutSc, cfg, handler) {
-    if (cutSc && cutSc.transitionDur !== undefined) return cutSc.transitionDur;
-    return cfg.transitionDur === undefined ? (handler.dur || 0.28) : cfg.transitionDur;
-  }
-
-  function runTransition() {
-    if (S.current && S.current.root) { S.current.root.style.transform = ''; S.current.root.style.opacity = ''; }
-    if (V.pptMode) return;
-    const box = document.getElementById('wipe');
-    if (!box || V.scenes.length < 2) return;
-    const cfg = V._cfgSnapshot(), { near, cutSc } = findNearestCut();
-    const name = (cutSc && cutSc.transition) || cfg.transition || 'fade';
-    const handler = V.transitions[name] || V.transitions.fade;
-    if (!handler) return;
-    if (S.wipeState.name !== name) {
-      box.innerHTML = '';
-      S.wipeState = { name, handler, dom: handler.mount ? handler.mount(box, cfg) : {} };
-    }
-    handler.update(S.wipeState.dom, near, resolveCutDur(cutSc, cfg, handler), S.current, cfg);
-  }
-
-  function updateHud() {
-    const el = document.getElementById('hud');
-    if (!el || el.classList.contains('is-off') || !(V.duration > 0)) return;
-    const steps = Math.max(400, (V.stageWidth || 1920) * 2);
-    el.querySelector('.hud-bar').style.width = ((Math.round(clamp(S.now / V.duration) * steps) / steps) * 100).toFixed(4) + '%';
+  function restoreSceneFrame(sc, frame) {
+    lastSeekTarget = -1;
+    S.now = rt.now = prevRenderNow = frame.now;
+    S.idleSec = frame.idle;
+    rt.clock = frame.clock;
+    if (RECORD || V.pptMode) rt.checkpointsRuntime.syncRecordCheckpoints(S.now);
+    // 已取消的帧不能重新发布。恢复同一位置并分配新帧号，防止旧请求写回。
+    publishFrame(sc, frame.clock, frame.idle, true);
+    syncSceneCtxAndEndState(sc, frame.idle);
+    S.audioRt?.syncSceneVolume();
   }
 
   function syncSceneVideoClips(lt) {
@@ -195,7 +100,7 @@
     for (const clip of rt.videoClips) {
       if (!clip.isConnected) continue;
       if (clip._vclip && clip._vclip._syncedTick === tick) continue;
-      syncVideoClip(clip, lt, S.playing && !S.scrubbing && !S.localeLoading);
+      syncVideoClip(clip, lt, playRequested());
     }
   }
 
@@ -266,12 +171,11 @@
     S.ended = !S.playing && S.now >= V.duration - 0.01;
     document.body.classList.toggle('is-ended', S.ended);
     if (sandboxState.active && !sandboxState.entering && sandboxState.autoExitOnLast && sc === V.scenes[V.scenes.length - 1]) setSandboxActiveDom(false);
-    if (sc !== S.current) enter(sc);
     sc.ctx.clock = rt.clock;
     sc.ctx.alive = rt.clock;
     sc.ctx.sceneClock = rt.clock - sc.start;
     sc.ctx.idle = idle;
-    sc.ctx.playing = S.playing && !S.scrubbing && !S.localeLoading;
+    sc.ctx.playing = playRequested();
     sc.ctx.ended = S.ended;
     sc.ctx.pointer = ptr;
     sc.ctx.frame = V.getFrameState();
@@ -279,7 +183,7 @@
 
   function runSceneUpdate(sc, lt, idle) {
     rt.renderTick = (rt.renderTick || 0) + 1;
-    rt.isPlaying = S.playing && !S.scrubbing && !S.localeLoading;
+    rt.isPlaying = playRequested();
     rt.inSceneUpdate = true;
     try { sc.update(shouldContinueSceneAtEnd(sc, idle) ? lt + idle : lt, sc.ctx); }
     finally { rt.inSceneUpdate = false; }
@@ -288,13 +192,13 @@
   function publishFrame(sc, clock, idle, precise) {
     S.ended = !S.playing && S.now >= V.duration - 0.01;
     rt.frameRuntime.begin(sc, V.scenes.indexOf(sc), S.now, clock, idle, {
-      playing: S.playing && !S.scrubbing && !S.localeLoading, ended: S.ended, buffering: S.buffering,
+      playing: playRequested(), ended: S.ended, buffering: S.buffering,
       subsEnabled: S.showSubs, isRecord: RECORD, precise,
     });
   }
 
   function syncPlaybackFrame() {
-    const previous = V.getFrameState(), active = S.playing && !S.scrubbing && !S.localeLoading;
+    const previous = V.getFrameState(), active = playRequested();
     if (!S.current || !previous || (previous.playing === active && previous.ended === S.ended)) return;
     publishFrame(S.current, previous.clock, S.idleSec, true);
     syncSceneCtxAndEndState(S.current, S.idleSec);
@@ -308,19 +212,27 @@
     rt.frameRuntime.preview(V.getFrameState());
   }
 
-  function render(t, nextIdle, precise = true) {
-    if (!V.scenes.length || !Number.isFinite(t)) return;
-    const idle = RECORD ? 0 : (nextIdle === undefined ? S.idleSec : nextIdle);
+  function beginSceneFrame(t, idle, precise) {
     S.idleSec = idle;
-    const prevT = S.prevRenderNow;
     S.now = clamp(t, 0, V.duration - 0.001);
     const clock = RECORD ? S.now : S.now + S.ambientOffset;
-    S.prevRenderNow = S.now;
+    prevRenderNow = S.now;
     rt.now = S.now; rt.clock = clock;
     if (RECORD || V.pptMode) rt.checkpointsRuntime.syncRecordCheckpoints(S.now);
     const sc = sceneAt(S.now);
+    const previousFrame = V.getFrameState();
     publishFrame(sc, clock, idle, precise);
+    if (sc !== S.current) enter(sc, previousFrame);
     syncSceneCtxAndEndState(sc, idle);
+    return sc;
+  }
+
+  function render(t, nextIdle, precise = true) {
+    if (!V.scenes.length || !Number.isFinite(t)) return;
+    const idle = RECORD ? 0 : (nextIdle === undefined ? S.idleSec : nextIdle);
+    const prevT = prevRenderNow;
+    const sc = beginSceneFrame(t, idle, precise);
+    const clock = rt.clock;
     const lt = S.now - sc.start, idx = V.scenes.indexOf(sc);
 
     runTransition();
@@ -332,45 +244,18 @@
     const videoCue = V.pptMode ? null : rt.subtitlesRuntime.prepareVideoCue(sc, lt);
     runSceneUpdate(sc, lt, idle);
     syncSceneVideoClips(lt);
-    S.activeCueIdx = rt.subtitlesRuntime.updateSubs(sc, idx, lt, S.now, clock, S.showSubs, videoCue);
-    rt.layersRuntime.updateLayers(sc, idx, lt, S.now, S.activeCueIdx >= 0);
+    const activeCueIdx = rt.subtitlesRuntime.updateSubs(sc, idx, lt, S.now, clock, S.showSubs, videoCue);
+    rt.layersRuntime.updateLayers(sc, idx, lt, S.now, activeCueIdx >= 0);
     if (!RECORD && !V.pptMode) rt.checkpointsRuntime.checkSceneCheckpoints(sc, idx, prevT, S.now, { isRecord: false, playing: S.playing, scrubbing: S.scrubbing, pause, play });
     const aState = S.audioRt ? S.audioRt.getState(S.now) : { hasAudio: false, muted: false, voiceOn: true, volume: 1 };
     V.emit('onRender', {
       frame: V.getFrameState(), now: S.now, clock, alive: clock, idle, ended: S.ended, prevT, lt,
-      scene: sc, sceneIndex: idx, activeCueIdx: S.activeCueIdx, playing: S.playing, scrubbing: S.scrubbing,
+      scene: sc, sceneIndex: idx, activeCueIdx, playing: S.playing, scrubbing: S.scrubbing,
       buffering: S.buffering, sandbox: sandboxState.active, pointer: ptr, hasAudio: aState.hasAudio,
       isRecord: RECORD, muted: aState.muted, voiceOn: aState.voiceOn !== false, volume: aState.volume,
     });
     completeFrameUI();
     changed('playback', 'timeline', 'chapters', 'presentation');
-  }
-
-  function dampAxis(cur, target, k) {
-    const next = cur + (target - cur) * k;
-    return Math.abs(target - next) < 0.0005 ? target : next;
-  }
-
-  function syncStagePointerVars() {
-    if (RECORD || !S.stage) return;
-    const sig = `${ptr.sx.toFixed(4)}|${ptr.sy.toFixed(4)}|${ptr.presence.toFixed(4)}|${Math.round(ptr.x)}|${Math.round(ptr.y)}|${ptr.inside ? 1 : 0}`;
-    if (S.stage._ptrSig === sig) return;
-    S.stage._ptrSig = sig;
-    S.stage.style.setProperty('--ptr-x', ptr.sx.toFixed(4));
-    S.stage.style.setProperty('--ptr-y', ptr.sy.toFixed(4));
-    S.stage.style.setProperty('--ptr-px', Math.round(ptr.x) + 'px');
-    S.stage.style.setProperty('--ptr-py', Math.round(ptr.y) + 'px');
-    S.stage.style.setProperty('--ptr-inside', ptr.inside ? '1' : '0');
-    S.stage.style.setProperty('--ptr-presence', ptr.presence.toFixed(4));
-  }
-
-  function stepPointerSmoothing(dt) {
-    if (RECORD || !S.stage) return;
-    const k = dt > 0 ? 1 - Math.exp(-dt * 12) : 0.25;
-    ptr.sx = dampAxis(ptr.sx, ptr.inside ? ptr.nx : 0, k);
-    ptr.sy = dampAxis(ptr.sy, ptr.inside ? ptr.ny : 0, k);
-    ptr.presence = dampAxis(ptr.presence, ptr.inside ? 1 : 0, k);
-    syncStagePointerVars();
   }
 
   function shouldTickAmbientPause(sc) {
@@ -392,7 +277,7 @@
 
   function retryPlaybackAssets() {
     if (!S.bufferingError) return;
-    S.audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
+    audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
     S.audioRt?.retry();
     rt.frameRuntime.retryActive().catch(() => {});
     setBuffering(true);
@@ -414,7 +299,20 @@
     changed('playback');
   }
 
-  function syncAssetAvailability() {
+  function playRequested() {
+    return S.playing && !S.scrubbing && !S.localeLoading;
+  }
+
+  function canAdvance() {
+    return playRequested() && !S.waitingAssets && !RECORD && !V.pptMode;
+  }
+
+  function resumeMedia() {
+    lastTs = performance.now();
+    if (canAdvance()) S.audioRt?.startPlayback();
+  }
+
+  function syncAssetAvailability(resume = true) {
     const source = rt.frameRuntime.readiness();
     const error = S.audioRt.hasError() ? 'narrationFailed' : (source.failed ? 'visualFailed' : '');
     const next = source.waiting || Boolean(error), previous = S.waitingAssets;
@@ -422,10 +320,9 @@
     if (next || previous) setBuffering(next, error);
     syncLoadingProgress();
     if (next && !previous) S.audioRt.pausePlayback();
-    if (!next && previous && S.playing && !S.scrubbing) {
+    if (!next && previous && resume && canAdvance()) {
       S.audioRt.seekTracks(S.now);
-      S.audioRt.startPlayback();
-      S.lastTs = performance.now();
+      resumeMedia();
     }
   }
 
@@ -435,51 +332,70 @@
     render(S.now, 0, false);
   }
 
+  function finishPlayback() {
+    // 音轨 ended 和下一帧时钟可能都跨过终点，暂停先收回播放意图，避免重复通知。
+    if (!canAdvance()) return;
+    render(V.duration - 0.001, 0);
+    pause();
+    V.emit('onEnded', { duration: V.duration, scene: S.current });
+  }
+
   function advanceAudioClock(ts, rawDt) {
     const mTime = S.audioRt.tickMasterClock();
-    S.lastTs = ts;
+    lastTs = ts;
     if (mTime != null) {
-      S.audioStallSince = 0; setBuffering(false);
+      audioStallSince = 0; setBuffering(false);
       if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && mTime >= S.current.start + S.current.duration - 0.03) {
         seek(S.current.start + 0.02); return;
       }
-      if (mTime >= V.duration - 0.01) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
+      if (mTime >= V.duration - 0.01) finishPlayback();
       else render(mTime, 0, false);
       return;
     }
     const audioWaiting = S.audioRt.canUseMasterClock();
-    if (!audioWaiting) S.audioStallSince = 0;
-    else if (!S.audioStallSince) S.audioStallSince = ts;
-    setBuffering(audioWaiting && ts - S.audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
+    if (!audioWaiting) audioStallSince = 0;
+    else if (!audioStallSince) audioStallSince = ts;
+    setBuffering(audioWaiting && ts - audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
     renderBufferingFrame(rawDt);
   }
 
   function advanceWallClock(ts) {
-    S.audioStallSince = 0; setBuffering(false);
-    const dt = Math.min(0.1, (ts - S.lastTs) / 1000) * S.playbackRate;
-    S.lastTs = ts;
+    audioStallSince = 0; setBuffering(false);
+    const dt = Math.min(0.1, (ts - lastTs) / 1000) * S.playbackRate;
+    lastTs = ts;
     if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && S.now + dt >= S.current.start + S.current.duration - 0.03) {
       seek(S.current.start + 0.02); return;
     }
     if (S.audioRt) S.audioRt.syncWithWallClock(S.now);
-    if (S.now + dt >= V.duration - 0.002) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
+    if (S.now + dt >= V.duration - 0.002) finishPlayback();
     else render(S.now + dt, 0, false);
   }
 
-  function frame(ts) {
-    const rawDt = S.lastFrameTs > 0 ? clamp((ts - S.lastFrameTs) / 1000, 0, 0.1) : 0;
-    S.lastFrameTs = ts;
-    if (rt.frameRuntime.isHeld()) { S.lastTs = ts; requestAnimationFrame(frame); return; }
+  function tick(ts) {
+    const rawDt = lastFrameTs > 0 ? clamp((ts - lastFrameTs) / 1000, 0, 0.1) : 0;
+    lastFrameTs = ts;
+    if (rt.frameRuntime.isHeld()) { lastTs = ts; return; }
     stepPointerSmoothing(rawDt);
     syncAssetAvailability();
-    if (S.localeLoading) S.lastTs = ts;
+    if (S.localeLoading) lastTs = ts;
     else if (V.pptMode && S.pptRt) { if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); } }
-    else if (S.scrubbing) { S.lastTs = ts; renderBufferingFrame(rawDt); }
-    else if (S.playing) {
-      if (S.waitingAssets) { S.lastTs = ts; renderBufferingFrame(rawDt); }
+    else if (S.scrubbing) { lastTs = ts; renderBufferingFrame(rawDt); }
+    else if (S.playing && !RECORD) {
+      if (S.waitingAssets) { lastTs = ts; renderBufferingFrame(rawDt); }
       else if (S.audioRt && S.audioRt.canUseMasterClock()) advanceAudioClock(ts, rawDt);
       else advanceWallClock(ts);
     } else if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); }
+  }
+
+  function frame(ts) {
+    const playing = S.playing;
+    try { tick(ts); }
+    catch (error) {
+      // 播放跨幕失败时让用户能从上一帧重试，暂停态持续报错则停止循环。
+      if (!playing) throw error;
+      pause();
+      rt.frameRuntime.report(error);
+    }
     requestAnimationFrame(frame);
   }
 
@@ -491,10 +407,9 @@
     document.body.classList.remove('is-ended');
     rt.checkpointsRuntime.closeCheckpointOverlay();
     fn.setOpenMenu(ui.bar, '');
-    S.playing = true; S.audioStallSince = 0; setBuffering(false);
-    S.lastTs = performance.now();
-    syncAssetAvailability();
-    if (S.audioRt && !S.waitingAssets && !S.scrubbing) S.audioRt.startPlayback();
+    S.playing = true; audioStallSince = 0; setBuffering(false);
+    syncAssetAvailability(false);
+    resumeMedia();
     document.body.classList.add('playing');
     syncPlaybackFrame();
     changed('playback');
@@ -503,7 +418,7 @@
   }
 
   function pause() {
-    S.playing = false; S.audioStallSince = 0; setBuffering(false); S.idleSec = 0;
+    S.playing = false; audioStallSince = 0; setBuffering(false); S.idleSec = 0;
     S.ended = S.now >= V.duration - 0.01;
     document.body.classList.remove('playing');
     document.body.classList.toggle('is-ended', S.ended);
@@ -519,7 +434,8 @@
     S.playbackRate = clamp(Number(rate) || 1, 0.25, 4);
     rt.playbackRate = S.playbackRate;
     if (S.audioRt) S.audioRt.setRate(S.playbackRate);
-    fn.syncRateBtnUI(); fn.syncRateMenuSelection();
+    // 倍速命令返回时，按钮文案和选中项须与同步读取的速率一致。宿主订阅仍按微任务合并。
+    fn.syncSpeed();
     changed('speed'); V.emit('onRateChange', S.playbackRate);
   }
 
@@ -534,10 +450,10 @@
     if (!Number.isFinite(t)) return;
     if (V.pptMode && S.pptRt && !S.pptRt.isInternalRender()) { S.pptRt.seekToNearestPage(t); return; }
     const target = clamp(t, 0, V.duration - 0.001), ts = performance.now();
-    if (!force && Math.abs(target - S.lastSeekTarget) < 0.015 && Math.abs(target - S.now) < 0.015 && ts - S.lastSeekAt < 250) return;
-    S.lastTs = ts; S.idleSec = 0; S.audioStallSince = 0;
+    if (!force && Math.abs(target - lastSeekTarget) < 0.015 && Math.abs(target - S.now) < 0.015 && ts - lastSeekAt < 250) return;
+    lastTs = ts; S.idleSec = 0; audioStallSince = 0;
     if (!S.waitingAssets && !S.bufferingError) setBuffering(false);
-    S.lastSeekTarget = target; S.lastSeekAt = ts;
+    lastSeekTarget = target; lastSeekAt = ts;
     rt.checkpointsRuntime?.onSeek?.(target);
     V.emit('onBeforeSeek', target);
     render(target, 0);
@@ -553,34 +469,60 @@
   function beginScrub(t) {
     requireTime(t);
     if (S.scrubbing || V.pptMode || RECORD || S.localeLoading) throw new DOMException('Cannot begin scrub', 'InvalidStateError');
-    S.scrubbing = true; S.lastScrubSeek = performance.now();
+    S.scrubbing = true; lastScrubSeek = performance.now();
     S.audioRt.pausePlayback();
     document.body.classList.add('scrubbing');
     seek(t); changed('playback', 'timeline');
-    return ++S.scrubId;
+    return ++scrubId;
   }
 
-  function previewScrub(t, gesture = S.scrubId) {
+  function previewScrub(t, gesture = scrubId) {
     requireTime(t);
-    if (!S.scrubbing || gesture !== S.scrubId) return;
+    if (!S.scrubbing || gesture !== scrubId) return;
     const ts = performance.now();
-    if (ts - S.lastScrubSeek > 120) { S.lastScrubSeek = ts; seek(t); }
+    if (ts - lastScrubSeek > 120) { lastScrubSeek = ts; seek(t); }
     else render(t);
   }
 
-  function endScrub(t = S.now, gesture = S.scrubId) {
+  function endScrub(t = S.now, gesture = scrubId) {
     requireTime(t);
-    if (!S.scrubbing || gesture !== S.scrubId) return;
+    if (!S.scrubbing || gesture !== scrubId) return;
     S.scrubbing = false;
     document.body.classList.remove('scrubbing');
     seek(t, true);
-    syncAssetAvailability();
-    if (S.playing && !S.waitingAssets) S.audioRt.startPlayback();
+    syncAssetAvailability(false);
+    resumeMedia();
     changed('playback', 'timeline');
   }
 
+  function releaseLocaleScene() {
+    S.current?.root?.remove();
+    S.current = null;
+    lastSeekTarget = -1;
+  }
+
+  function beginLocaleChange(target, shared) {
+    if (!shared) endScrub();
+    S.localeLoading = true;
+    S.pendingLang = target;
+    changed('locale', 'playback', 'timeline');
+    if (shared) return;
+    S.audioRt?.pausePlayback();
+    for (const clip of rt.videoClips) clip.pause?.();
+  }
+
+  function finishLocaleChange(shared) {
+    S.localeLoading = false;
+    S.pendingLang = null;
+    if (shared) lastTs = performance.now();
+    else resumeMedia();
+    syncPlaybackFrame();
+    changed('locale', 'playback', 'timeline');
+  }
+
   Object.assign(fn, {
-    render, syncPlaybackFrame, seek, play, pause, replay, setRate, setSubs,
+    releaseLocaleScene, beginLocaleChange, finishLocaleChange,
+    render, playRequested, seek, play, pause, replay, setRate, setSubs,
     requireTime, beginScrub, previewScrub, endScrub, retryPlaybackAssets,
     isInteractiveHold, enterSandbox, exitSandbox, tryEgg,
   });
@@ -641,11 +583,11 @@
   function wireRuntimeInterfaces(cfg, uiCfg, savedPrefs) {
     S.audioRt = rt.factories.createAudioRuntime({
       params, isRecord: RECORD,
-      isPlaying: () => S.playing && !S.scrubbing && !S.localeLoading && !S.waitingAssets,
+      isPlaying: canAdvance,
       getNow: () => S.now, getCurrentScene: () => S.current,
-      markSeekApplied: target => { S.lastSeekTarget = target; S.lastSeekAt = performance.now(); },
+      markSeekApplied: target => { lastSeekTarget = target; lastSeekAt = performance.now(); },
       onSoundUI: fn.syncSoundMenuUI, onAudioBlocked: () => fn.flashOsd(uiText('osdBlocked'), 1800),
-      onEnded: () => { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); },
+      onEnded: finishPlayback,
       onVisibilitySync: t => render(t, 0), onBgmUnavailable: fn.syncSoundMenuUI,
     });
     if (V.pptMode) { S.showSubs = params.has('subs'); document.body.classList.toggle('nosubs', !S.showSubs); }
@@ -713,14 +655,15 @@
     wireRuntimeInterfaces(cfg, uiCfg, rt.prefsRuntime ? rt.prefsRuntime.readSaved(uiCfg) : null);
     fn.exposePlayer();
     mountStartChrome(cfg, uiCfg);
-    if (!S.unsubFrameProgress && rt.frameRuntime.onProgress) {
-      S.unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
+    unsubChrome = fn.observeChrome(V.player);
+    if (!unsubFrameProgress && rt.frameRuntime.onProgress) {
+      unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
     }
     if (rt.loading) { rt.loading.lock(document.getElementById('viewport')); rt.loading.lock(ui.bar); }
     V.emit('onStart', rt.playerCtl);
 
     fn.fit(); addEventListener('resize', fn.fit);
-    S.lastFrameTs = performance.now(); S.ambientOffset = 0; S.idleSec = 0;
+    lastFrameTs = performance.now(); S.ambientOffset = 0; S.idleSec = 0;
     startInitialRender(uiCfg);
     if (rt.loading) return revealPreparedPlayer(cfg);
     beginPlaybackLoop(cfg);
@@ -742,6 +685,13 @@
       }
       await V.start();
     } catch (error) {
+      unsubFrameProgress?.();
+      unsubFrameProgress = null;
+      unsubChrome?.();
+      unsubChrome = null;
+      removeEventListener('resize', fn.fit);
+      S.audioRt?.dispose();
+      rt.frameRuntime.abortStartup();
       rt.loading?.fail();
       rejectReady(error);
       throw error;

@@ -281,32 +281,6 @@
     });
   }
 
-  function getSceneLocaleOverride(sc, si) {
-    const lang = V.getActiveLang();
-    const scenes = lang && V.locales[lang] && V.locales[lang].scenes;
-    if (!scenes) return null;
-    return (sc.id && scenes[sc.id]) || scenes[si] || null;
-  }
-
-  function mergeLocalizedLine(lineObj, scLoc, rawOv) {
-    const patch = typeof rawOv === 'string' ? { text: rawOv } : (rawOv || {});
-    const mergedAnchors = Object.assign({}, lineObj.anchors || {}, scLoc.anchors || {}, patch.anchors || {});
-    const merged = Object.assign({}, lineObj, patch, { anchors: mergedAnchors });
-    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'speechText')) delete merged.speechText;
-    // 多语种各自配音时清理基线 spoken；共用单语配音（sharedVoice）时保留原配音文本。
-    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'spoken') && !(V.isSharedVoice && V.isSharedVoice())) {
-      delete merged.spoken;
-    }
-    return merged;
-  }
-
-  function applyLocaleLine(lineObj, scLoc, li) {
-    if (!scLoc) return lineObj;
-    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
-    if (!rawOv && !scLoc.anchors) return lineObj;
-    return mergeLocalizedLine(lineObj, scLoc, rawOv);
-  }
-
   function buildCueEntry(lineObj, cueStart, cueEnd) {
     return {
       start: cueStart,
@@ -357,11 +331,22 @@
       && bakedScene.cues.every(isBakedCueValid);
   }
 
+  function bakedFallback(baked) {
+    if (!baked) return 'missing';
+    if (V._rt.ignoreBakedLayout) return 'ignored';
+    return isLangBakedMatch(baked) ? 'invalid' : 'locale';
+  }
+
   function isBakedValid(baked) {
     if (!baked || V._rt.ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
     if (!Number.isFinite(baked.duration) || baked.duration <= 0) return false;
     if (!Array.isArray(baked.scenes) || baked.scenes.length !== V.scenes.length) return false;
-    return V.scenes.every((sc, idx) => isBakedSceneValid(sc, baked.scenes[idx]));
+    return V.scenes.every((sc, idx) => {
+      const cur = baked.scenes[idx], prev = baked.scenes[idx - 1];
+      // 逐幕时长和起点分别取整到毫秒，允许相邻端点相差一个舍入单位。
+      return isBakedSceneValid(sc, cur) && (!prev || cur.start + 0.001001 >= prev.start + prev.duration)
+        && cur.start + cur.duration <= baked.duration + 0.001001;
+    });
   }
 
   function resolveCueTiming(bSc, voiceDurs, si, li, lineObj, lt, CPS) {
@@ -394,51 +379,6 @@
     } else {
       sc.subCues.push(...splitSubCues(lineObj.text, cueStart, cueEnd, lineWords, spokenText).map(s => ({ ...s, speaker })));
     }
-  }
-
-  const SPEAKER_INHERIT_KEYS = ['voice', 'speed', 'pitch', 'style', 'instructions', 'model', 'provider', 'volume', 'xmlLang'];
-
-  function resolveSpeakerLabel(sp, key) {
-    if (sp.label === false || sp.label === '') return null;
-    return sp.label || sp.name || key;
-  }
-
-  function applySpeakerPreset(lineObj, speakers) {
-    const key = lineObj.speakerId || lineObj.speaker;
-    const raw = key && speakers ? speakers[key] : null;
-    if (!raw) return lineObj;
-    const sp = typeof raw === 'string' ? { voice: raw } : raw;
-    const out = Object.assign({}, lineObj, { speakerId: key, speaker: resolveSpeakerLabel(sp, key) });
-    for (const k of SPEAKER_INHERIT_KEYS) {
-      if (out[k] === undefined && sp[k] !== undefined) out[k] = sp[k];
-    }
-    return out;
-  }
-
-  function buildLocalizedLines(sc, scLoc, speakers) {
-    const locArr = Array.isArray(scLoc) ? scLoc : (scLoc && Array.isArray(scLoc.lines) ? scLoc.lines : null);
-    const count = locArr ? locArr.length : sc._origLines.length;
-    const out = [];
-    for (let li = 0; li < count; li++) {
-      const orig = sc._origLines[li];
-      const baseObj = orig ? (typeof orig === 'string' ? { text: orig } : orig) : { text: '' };
-      out.push(applySpeakerPreset(applyLocaleLine(baseObj, scLoc, li), speakers));
-    }
-    sc.lines = out;
-  }
-
-  function syncSceneLocaleMeta(sc, si, speakers) {
-    if (sc._explicitDuration === undefined && typeof sc.duration === 'number' && (!sc.lines || !sc.lines.length)) {
-      sc._explicitDuration = sc.duration;
-    }
-    if (sc._origTitle === undefined) sc._origTitle = sc.title;
-    sc.lines = sc.lines || [];
-    if (!sc._origLines) sc._origLines = sc.lines.slice();
-    const scLoc = getSceneLocaleOverride(sc, si);
-    sc.title = (scLoc && scLoc.title) || sc._origTitle;
-    sc._resolvedCheckpoints = null;
-    sc._resolvedSfx = null;
-    buildLocalizedLines(sc, scLoc, speakers);
   }
 
   function layoutScene(sc, si, t, bSc, voiceInfo, pacing) {
@@ -507,7 +447,7 @@
   }
 
   function collectSceneChapters(sc, si) {
-    const scLoc = getSceneLocaleOverride(sc, si);
+    const scLoc = V._rt.getSceneLocaleOverride(sc, si);
     const raw = typeof sc.chapters === 'function' ? sc.chapters(makeCtx(sc, si), sc, si) : sc.chapters;
     if (!Array.isArray(raw) || !raw.length) {
       return [{ id: sc.id || null, sceneIndex: si, title: sc.title, lt: 0, start: sc.start, pptAt: sc.pptAt, pptSkip: sc.pptSkip }];
@@ -553,26 +493,33 @@
     return list[0];
   };
 
-  V.layout = function () {
+  // 恢复上次成功语种时复用同一排布算法，避免重新调用刚刚抛错的外部布局钩子。
+  V._rt.rebuildTimeline = function () {
     const cfg = V.getCfg();
     const pacing = getPacing(cfg);
     V._rt.speech = V._rt.factories.createSpeech(cfg);
     const vv = (V.getActiveVoice ? V.getActiveVoice() : V.voice) || {};
     const voiceInfo = { durs: vv.durations || [], subs: resolveVoiceSubCues(vv), words: vv.words || [] };
-    V.scenes.forEach((sc, si) => syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
+    V.scenes.forEach((sc, si) => V._rt.syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
     const baked = vv.bakedLayout;
     const useBaked = isBakedValid(baked);
-    V.layoutInfo = Object.freeze({ source: useBaked ? 'baked' : 'estimated', gap: pacing.GAP });
+    V.layoutInfo = Object.freeze({ source: useBaked ? 'baked' : 'estimated', gap: pacing.GAP,
+      measured: Boolean(voiceInfo.durs.some(row => row?.some(t => t > 0))),
+      fallback: useBaked ? null : bakedFallback(baked) });
 
     let t = 0;
-    V.scenes.forEach((sc, si) => {
+    // 下一幕的起点沿用上一幕的排布结果，必须按幕序推进。
+    for (const [si, sc] of V.scenes.entries()) {
       t = layoutScene(sc, si, t, useBaked ? baked.scenes[si] : null, voiceInfo, pacing);
-    });
+    }
 
     V.duration = useBaked && typeof baked.duration === 'number' ? baked.duration : Math.max(0.1, t);
     V.totalDuration = V.duration;
     buildChaptersTable();
     collectGlKeyframes();
+  };
+  V.layout = function () {
+    V._rt.rebuildTimeline();
     V.emit('onLayout', { duration: V.duration, scenes: V.scenes, chapters: V.chapters });
   };
 

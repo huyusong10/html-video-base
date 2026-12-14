@@ -122,6 +122,12 @@ Add shortcut scripts to your project `package.json` alongside installing `html-v
 | `html-video render [id] [out.mp4] [--workers N] [--scene K] [--range a:b] [--fps N] [--res 4k\|WxH] [--scale N] [--encoder auto\|libx264\|h264_nvenc\|h264_qsv] [--quality N] [--preset P] [--lang en] [--no-bgm] [--no-cache] [--no-frame-reuse]` | Render MP4 with incremental scene cache and identical-frame reuse |
 | `html-video bundle [id ... \| --single \| --all] [--offline-pack] [--include-three] [--no-runtime \| --runtime-only] [--out dist]` | Bundle standalone static output with `html-video-package.json` (supports `--no-runtime` content packs and `--runtime-only` runtime export) |
 
+### Checking an edited course before delivery
+
+Keep `.html-video-build.json` in the course directory. For independent voice tracks, rebuild each edited language with its original voice settings. `verify` and `render` check the selected language. `bundle` checks the whole course, so rebuilding English alone will still leave a stale Chinese timeline blocking the bundle. For legacy courses, the tools check available speech digests and baked timings and warn when file hashes are unavailable.
+
+The render log reports the scope of `Cache dependencies` and lists zero-based scene numbers under `misses`. Shared scripts can read data across scenes, so one edit may invalidate the whole course. If a course constructs external URLs at runtime or uses live data, export a reference with `--no-cache --no-frame-reuse` before delivery.
+
 ---
 
 ## Reference Index (Read On Demand)

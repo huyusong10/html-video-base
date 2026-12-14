@@ -1,3 +1,4 @@
+import { mediaPath } from './build-files.mjs';
 // 统一静态资源、虚拟 /base/* 路由、206 Range 寻道与零依赖 SSE 热重载（/__hmr）服务模块
 import http from 'node:http';
 import fs from 'node:fs';
@@ -68,9 +69,10 @@ function resolveVirtualFile(pathname, videosDir) {
   const normRel = path.normalize(rel).replace(/^[/\\]+/, '');
 
   const localPath = path.join(videosDir, normRel);
-  if (isInsideDir(localPath, videosDir) && fs.existsSync(localPath)) {
-    return localPath;
-  }
+  if (!isInsideDir(localPath, videosDir)) return null;
+  const mapped = mediaPath(localPath);
+  if (fs.existsSync(mapped)) return mapped;
+  if (mapped !== localPath) return null;
   if (normRel === 'base' || normRel.startsWith('base' + path.sep)) {
     const sub = normRel.slice(4).replace(/^[/\\]+/, '');
     const pkgBasePath = path.join(RUNTIME_BASE_DIR, sub);

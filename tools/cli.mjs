@@ -2,10 +2,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { verifySpokenTimings } from './verify-sync.mjs';
+import { buildCourse } from './lib/build.mjs';
 import {
   ROOT, PKG_ROOT, TOOLS_DIR, VIDEOS_DIR, TEMPLATES_DIR,
-  listVideoIds, resolvePython, loadVideoSandbox, resolveLangMediaPaths, getSandboxCfg,
+  listVideoIds,
   normalizeCliArgs, isMainModule,
 } from './lib/paths.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
@@ -18,7 +18,7 @@ function run(bin, args, label, extraEnv = {}) {
     // Python 日志统一使用 UTF-8，避免本地代码页拒绝合法 Unicode 路径。
     env: Object.assign({}, process.env, { VIDEO_PROJECT_ROOT: ROOT, PYTHONIOENCODING: 'utf-8' }, extraEnv),
   });
-  if (r.status !== 0) process.exit(r.status || 1);
+  if (r.status !== 0) throw Object.assign(new Error((label || args[0]) + ' failed', { cause: r.error }), { exitCode: r.status || 1 });
 }
 
 const BUILD_CLI_SPEC = {
@@ -146,112 +146,17 @@ function resolveBuildTarget(args) {
     lang,
     videoDir,
     ttsEnv,
-    langArgs: lang ? ['--lang', lang] : [],
     flags: values,
   };
 }
 
-function assertMixReady(videoId, lang) {
-  const { sandbox, timingsPath, timingsRel, audioRel, bgmRel } = loadVideoSandbox(ROOT, videoId, {
-    ignoreBaked: true,
-    requireTimings: false,
-    lang,
-  });
-  if (!fs.existsSync(timingsPath) || !sandbox.V.voice) {
-    console.error(`Error: Missing timings (${timingsRel}) for '${videoId}'. Run "html-video build ${videoId}" first.`);
-    process.exit(1);
-  }
-  const durs = sandbox.V.voice.durations || [];
-  const mismatch = sandbox.V.scenes.length !== durs.length
-    || sandbox.V.scenes.some((sc, i) => !Array.isArray(durs[i]) || sc.lines.length !== durs[i].length);
-  if (mismatch) {
-    console.error(`Error: Spoken line count changed for '${videoId}'. Run "html-video build ${videoId}" instead of "mix".`);
-    process.exit(1);
-  }
-  const errors = [];
-  verifySpokenTimings(sandbox.V, errors);
-  if (errors.length) {
-    const build = `html-video build ${videoId}${lang ? ' --lang ' + lang : ''}`;
-    console.error(`Error: Spoken lines no longer match timings for '${videoId}'. Run "${build}" instead of "mix".\n${errors.join('\n')}`);
-    process.exit(1);
-  }
-  return { timingsRel, audioRel, bgmRel };
-}
-
 function cmdMix(args) {
-  const { videoId, lang, videoDir, ttsEnv, langArgs, flags } = resolveBuildTarget(args);
-  const { timingsRel, audioRel, bgmRel } = assertMixReady(videoId, lang);
-  const py = resolvePython(ROOT, true);
-  const rtDir = path.join(ROOT, '.runtime', `mix-${videoId}${lang ? '-' + lang : ''}`);
-  const linesJson = path.join(rtDir, 'lines.json');
-  const cuesJson = path.join(rtDir, 'cues.json');
-  const voiceDir = path.join(rtDir, 'voice');
-  const mixEnv = Object.assign({}, ttsEnv, { VOICE_CACHE_ONLY: '1' });
-
-  fs.rmSync(rtDir, { recursive: true, force: true });
-  fs.mkdirSync(rtDir, { recursive: true });
-
-  run(process.execPath, [path.join(TOOLS_DIR, 'export.mjs'), videoId, linesJson, cuesJson, ...langArgs],
-    `[1/3] Exporting timeline cues & subtitles for '${videoId}'...`, mixEnv);
-  if (audioRel) {
-    run(py, [path.join(TOOLS_DIR, 'voice.py'), linesJson, voiceDir, path.join(videoDir, timingsRel)],
-      `[2/3] Hydrating cached dry voices & remixing soundtrack + BGM stems...`, mixEnv);
-  }
-  if (audioRel || bgmRel) {
-    const outArg = audioRel ? path.join(videoDir, audioRel) : '';
-    const mixArgs = [path.join(TOOLS_DIR, 'mix.py'), cuesJson, voiceDir, outArg];
-    if (bgmRel) mixArgs.push(path.join(videoDir, bgmRel));
-    run(py, mixArgs, audioRel ? null : `[2/3] Remixing BGM stem for '${videoId}'...`, mixEnv);
-  }
-  fs.rmSync(rtDir, { recursive: true, force: true });
-
-  const verifyArgs = [path.join(TOOLS_DIR, 'verify-sync.mjs'), videoId, '--stamp-baked', ...langArgs];
-  if (flags.visual) verifyArgs.push('--visual');
-  if (flags.strict) verifyArgs.push('--strict');
-  run(process.execPath, verifyArgs, `[3/3] Stamping bakedLayout & running audio-visual sync verification...`, mixEnv);
-
-  console.log(`Offline remix complete for '${videoId}${lang ? ':' + lang : ''}'.`);
+  buildCourse(resolveBuildTarget(args), true, run);
 }
 
 function cmdBuild(args) {
-  const { videoId, lang, videoDir, ttsEnv, langArgs, flags } = resolveBuildTarget(args);
-  if (flags['mix-only']) { cmdMix(args); return; }
-  const py = resolvePython(ROOT, true);
-  const rtDir = path.join(ROOT, '.runtime', `build-${videoId}${lang ? '-' + lang : ''}`);
-  const linesJson = path.join(rtDir, 'lines.json');
-  const cuesJson = path.join(rtDir, 'cues.json');
-  const voiceDir = path.join(rtDir, 'voice');
-
-  const { sandbox } = loadVideoSandbox(ROOT, videoId, { ignoreBaked: true, requireTimings: false, lang });
-  const cfg = getSandboxCfg(sandbox.V);
-  const { timingsRel, audioRel, bgmRel } = resolveLangMediaPaths(cfg, lang);
-  const hasLines = (sandbox.V.scenes || []).some(sc => Array.isArray(sc.lines) && sc.lines.length > 0);
-
-  fs.rmSync(rtDir, { recursive: true, force: true });
-  fs.mkdirSync(rtDir, { recursive: true });
-
-  run(process.execPath, [path.join(TOOLS_DIR, 'export.mjs'), videoId, linesJson, cuesJson, ...langArgs],
-    `[1/4] Exporting scene script & config for '${videoId}'...`, ttsEnv);
-  if (audioRel || bgmRel || hasLines) {
-    run(py, [path.join(TOOLS_DIR, 'voice.py'), linesJson, voiceDir, path.join(videoDir, timingsRel)],
-      `[2/4] Synthesizing TTS voice, word boundaries & 30Hz envelopes...`, ttsEnv);
-  }
-  run(process.execPath, [path.join(TOOLS_DIR, 'export.mjs'), videoId, linesJson, cuesJson, ...langArgs],
-    `[3/4] Computing timeline cues, subtitles & mixing soundtrack + BGM stems...`, ttsEnv);
-  if (audioRel || bgmRel) {
-    const outArg = audioRel ? path.join(videoDir, audioRel) : '';
-    const mixArgs = [path.join(TOOLS_DIR, 'mix.py'), cuesJson, voiceDir, outArg];
-    if (bgmRel) mixArgs.push(path.join(videoDir, bgmRel));
-    run(py, mixArgs, null, ttsEnv);
-  }
-  fs.rmSync(rtDir, { recursive: true, force: true });
-
-  const verifyArgs = [path.join(TOOLS_DIR, 'verify-sync.mjs'), videoId, '--stamp-baked', ...langArgs];
-  if (flags.visual) verifyArgs.push('--visual');
-  if (flags.strict) verifyArgs.push('--strict');
-  run(process.execPath, verifyArgs, `[4/4] Stamping bakedLayout & running audio-visual sync verification...`, ttsEnv);
-
-  console.log(`Build complete for '${videoId}${lang ? ':' + lang : ''}'.`);
+  const target = resolveBuildTarget(args);
+  buildCourse(target, Boolean(target.flags['mix-only']), run);
 }
 
 function getPkgVersion() {
@@ -342,8 +247,13 @@ const COMMANDS = {
 export function runCli(argv = process.argv.slice(2)) {
   const [cmd = 'help', ...rest] = normalizeCliArgs(argv);
   const handler = COMMANDS[cmd];
-  if (handler) handler(rest);
-  else printHelp();
+  try {
+    if (handler) handler(rest);
+    else printHelp();
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = error.exitCode || 1;
+  }
 }
 
 if (isMainModule(import.meta.url)) runCli();

@@ -1,10 +1,9 @@
 /* core/13b-player-locale.js · 运行时多语种资源按需加载、逻辑进度映射与无损热切换 */
 (function (V) {
   V._rt.factories.createPlayerLocale = function (ctx) {
-    const { S, fn, ui, sandboxState, RECORD, uiText, changed } = ctx;
+    const { S, fn } = ctx;
     const { clamp } = V.u;
     const rt = V._rt;
-    const getUiCfg = rt.ui.getUiCfg;
 
     function loadOptionalScript(src) {
       return new Promise(resolve => {
@@ -59,9 +58,20 @@
       else finalizeLocaleFallback(lang);
     }
 
+    function warnMixedEntry(scripts) {
+      if (!ctx.DEV || !V.scenes.length || !Array.isArray(scripts)) return;
+      const expected = scripts.map(src => new URL(src, document.baseURI).href);
+      const actual = Array.from(document.scripts, tag => tag.src).filter(src => expected.includes(src));
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+        console.warn('Static scripts differ from sceneScripts', { entry: location.pathname, expected, actual,
+          scenes: V.scenes.map((sc, i) => sc.id || i) });
+      }
+    }
+
     async function ensureDynamicBootAssets() {
       if (V.captureVoice && V.voice) V.captureVoice(V.voice);
       const cfg = V.getCfg();
+      warnMixedEntry(cfg.sceneScripts);
       if (V.scenes.length === 0 && Array.isArray(cfg.sceneScripts)) {
         for (const rel of cfg.sceneScripts) await loadOptionalScript(rel);
       }
@@ -135,7 +145,10 @@
     }
 
     async function prepareLocale(target) {
-      if (shouldProbeLocalePack(target)) await loadOptionalScript(`locales/${target}.js`);
+      if (shouldProbeLocalePack(target)) {
+        const loaded = await loadOptionalScript(`locales/${target}.js`);
+        if (!loaded && V.isSharedVoice() && !V.locales[target]) return null;
+      }
       if (V.isSharedVoice && V.isSharedVoice()) {
         return { voice: V.voices._base || V.voice || null, sharedVoice: true };
       }
@@ -143,74 +156,6 @@
       const cached = V.voices[target] || (!secondary && V.voices._base);
       if (cached) return { voice: cached };
       return fetchLocaleTimingsForTarget(target, secondary);
-    }
-
-    function syncStaticBarLabels(bar, cfg) {
-      const home = bar.querySelector('.ctrl-home');
-      if (home) {
-        home.href = cfg.homeUrl || '';
-        const ht = cfg.homeLabel || uiText('home');
-        home.title = ht;
-        home.setAttribute('aria-label', ht);
-      }
-      const chapTrig = bar.querySelector('.chap-trigger');
-      if (chapTrig) chapTrig.title = uiText('chapTrigger');
-      const chapHd = bar.querySelector('.chap-menu-hd');
-      if (chapHd) chapHd.textContent = uiText('chapHeader');
-      if (ui.mute) ui.mute.setAttribute('aria-label', uiText('soundLabel'));
-      if (ui.toPpt) {
-        const pt = uiText('switchToPpt');
-        ui.toPpt.title = pt;
-        ui.toPpt.setAttribute('aria-label', pt);
-      }
-    }
-
-    function refreshDownloads(bar, cfg, uiCfg) {
-      ui.stopDownloadSync?.();
-      for (const el of bar.querySelectorAll('.ctrl-pptx-download,.pptx-wrap,.ctrl-offline-download')) el.remove();
-      if (V.pptMode) fn.addPptxDownload(bar, cfg, uiCfg);
-      fn.addOfflinePackDownload(bar, uiCfg);
-    }
-
-    function refreshActionLabels() {
-      for (const c of V.controls) {
-        if (!c._el || !c.labelKey) continue;
-        const label = fn.controlLabel(c);
-        c._el.title = label;
-        c._el.setAttribute('aria-label', label);
-        if (!c.icon && !c.render) c._el.textContent = label;
-      }
-    }
-
-    function refreshLocalizedChrome(cfg, uiCfg) {
-      if (ui.retry) ui.retry.textContent = uiText('retryPlayback');
-      fn.syncBufferingText();
-      if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
-      if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
-      fn.syncStartHint(cfg);
-      if (RECORD) return;
-      const bar = ui.bar;
-      if (!bar) return;
-      refreshDownloads(bar, cfg, uiCfg);
-      refreshActionLabels();
-      fn.buildLangMenu(bar);
-      if (V.pptMode && S.pptRt) {
-        S.pptRt.refreshChrome(cfg, uiCfg);
-        fn.syncSubsBtnUI();
-        fn.syncFullUI();
-        return;
-      }
-      syncStaticBarLabels(bar, cfg);
-      ui.track.setAttribute('aria-label', uiText('progressLabel'));
-      ui.track.setAttribute('aria-valuemax', String(V.duration));
-      fn.mountTrackMarks(bar.querySelector('.track'), uiCfg);
-      fn.buildRateMenu(bar, uiCfg);
-      fn.buildChapters(bar);
-      fn.buildSoundMenu(bar);
-      fn.buildSubsMenu();
-      fn.syncRateBtnUI();
-      fn.syncSubsBtnUI();
-      fn.syncFullUI();
     }
 
     function resolveTargetLangCode(nextLang) {
@@ -231,35 +176,54 @@
         fn.render(S.now, S.idleSec, false);
         return;
       }
-      S.lastSeekTarget = -1;
       fn.seek(resolveMappedPos(pos), true);
     }
 
-    function applyPostLocaleReload(pos, target, shared = false) {
-      if (V.syncDocLangAttrs) V.syncDocLangAttrs();
+    function applyPostLocaleReload(pos, shared) {
       const keepRoot = keepSceneAliveOnLocale(shared);
-      if (!keepRoot) {
-        if (S.current && S.current.root) S.current.root.remove();
-        S.current = null;
-      }
-      V.layout();
+      if (!keepRoot) fn.releaseLocaleScene();
       if (V.pptMode && S.pptRt) S.pptRt.rebuildPages();
-      const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
+      const cfg = V.getCfg();
       if (cfg.title) document.title = cfg.title;
-      fn.mountHudTicks(uiCfg);
       if (S.audioRt && !V.pptMode && !shared) S.audioRt.reloadTracks(cfg);
       fn.refreshCatalog();
-      refreshLocalizedChrome(cfg, uiCfg);
       syncReloadedLocaleStage(pos, keepRoot);
-      V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
-      const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
-      if (hit) fn.flashOsd(hit.label);
     }
 
-    function pauseMediaForLocaleSwitch(shared) {
-      if (shared) return;
-      if (S.audioRt) S.audioRt.pausePlayback();
-      for (const clip of rt.videoClips) if (clip.pause) clip.pause();
+    function commitLocale(target, prepared) {
+      const pos = captureLogicalPos();
+      const previous = { lang: rt.activeLang, overridden: rt.langOverridden, voice: V.voice, title: document.title };
+      const shared = Boolean(prepared.sharedVoice);
+      let layoutReady = false;
+      try {
+        rt.langOverridden = true;
+        rt.activeLang = target;
+        V.voice = prepared.voice;
+        V.syncDocLangAttrs?.();
+        V.layout();
+        layoutReady = true;
+        applyPostLocaleReload(pos, shared);
+        V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
+        if (!shared) V.resetCheckpoints();
+      } catch (failure) {
+        rt.activeLang = previous.lang;
+        rt.langOverridden = previous.overridden;
+        V.voice = previous.voice;
+        document.title = previous.title;
+        try {
+          V.syncDocLangAttrs?.();
+          rt.rebuildTimeline();
+          // 布局钩子失败时旧根和音轨还在，重建反而会丢失组件状态。已切换的部分才需要重新挂载。
+          if (layoutReady) applyPostLocaleReload(pos, shared);
+        }
+        catch (recovery) {
+          fn.pause();
+          throw new AggregateError([failure, recovery], 'Locale switch and recovery failed: ' + target);
+        }
+        throw failure;
+      }
+      const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
+      if (hit) fn.flashOsd(hit.label);
     }
 
     async function applyLang(nextLang) {
@@ -268,38 +232,25 @@
       if (target === prevLang) return prevLang;
       const shared = Boolean(V.isSharedVoice && V.isSharedVoice());
       // 等待资源时保留用户的播放意图；共用单语配音时仅切换字幕与画布文案，不打断播放中的音频。
-      if (!shared) fn.endScrub();
-      S.localeLoading = true;
-      S.pendingLang = target;
-      changed('locale', 'playback', 'timeline');
       try {
-        pauseMediaForLocaleSwitch(shared);
+        fn.beginLocaleChange(target, shared);
         V.captureVoice(V.voice);
         const prepared = await prepareLocale(target);
         if (!prepared) return prevLang;
-        const pos = captureLogicalPos();
-        rt.langOverridden = true;
-        rt.activeLang = target;
-        V.voice = prepared.voice;
-        if (!shared) V.resetCheckpoints();
-        applyPostLocaleReload(pos, V.getActiveLang(), Boolean(prepared.sharedVoice));
+        commitLocale(target, prepared);
         return V.getActiveLang();
       } finally {
-        S.localeLoading = false;
-        S.pendingLang = null;
-        S.lastTs = performance.now();
-        if (!shared && S.playing && S.audioRt && !S.waitingAssets) S.audioRt.startPlayback();
-        fn.syncPlaybackFrame();
-        changed('locale', 'playback', 'timeline');
+        fn.finishLocaleChange(shared);
       }
     }
 
+    let localeSwitch = Promise.resolve();
     function setLang(nextLang) {
-      const pending = S.localeSwitch.then(() => applyLang(nextLang));
-      S.localeSwitch = pending.catch(() => {});
+      const pending = localeSwitch.then(() => applyLang(nextLang));
+      localeSwitch = pending.catch(() => {});
       return pending;
     }
 
-    Object.assign(fn, { loadOptionalScript, setLang, ensureDynamicBootAssets, refreshLocalizedChrome });
+    Object.assign(fn, { loadOptionalScript, setLang, ensureDynamicBootAssets });
   };
 })(globalThis.V = globalThis.V || {});

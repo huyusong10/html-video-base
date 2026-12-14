@@ -110,7 +110,7 @@
 
     function playerState() {
       return Object.freeze({
-        now: S.now, playing: S.playing && !S.scrubbing && !S.localeLoading,
+        now: S.now, playing: fn.playRequested(),
         ended: S.ended, sceneIndex: V.scenes.indexOf(S.current), mode: V.environment.mode,
         sandbox: sandboxState.active, rate: S.playbackRate, buffering: S.buffering,
         error: S.bufferingError ? uiText(S.bufferingError) : null,
@@ -144,7 +144,7 @@
     function readPlayback() {
       return {
         available: !RECORD && !V.pptMode, ready: S.playerReady, playRequested: S.playing,
-        advancing: S.playing && !S.scrubbing && !S.localeLoading && !S.buffering,
+        advancing: fn.playRequested() && !S.buffering,
         ended: S.ended, buffering: S.buffering,
         loadingProgress: S.loadingProgress, loadingLabel: S.loadingLabel || null,
         errorCode: S.bufferingError || null, error: S.bufferingError ? uiText(S.bufferingError) : null,
@@ -177,31 +177,7 @@
       return fn.setLang(entry?.code || code).then(lang => lang || V.getBaseLang() || 'zh-CN');
     }
 
-    function appendSceneSubtitleCues(scene, sceneIndex, out) {
-      // 与 10-subtitles.js 保持单一真相源：存在精细断句 subCues 时优先导出，否则回退到整句 cues。
-      const list = Array.isArray(scene.subCues) && scene.subCues.length ? scene.subCues : (scene.cues || []);
-      const baseStart = Number(scene.start) || 0;
-      for (let i = 0; i < list.length; i++) {
-        const cue = list[i];
-        if (!cue || !cue.text) continue;
-        out.push({
-          sceneIndex,
-          cueIndex: i,
-          start: baseStart + (Number(cue.start) || 0),
-          end: baseStart + (Number(cue.end) || 0),
-          text: String(cue.text),
-          speaker: cue.speaker || null,
-        });
-      }
-    }
-
-    function readSubtitleCues() {
-      const out = [];
-      for (let i = 0; i < V.scenes.length; i++) {
-        appendSceneSubtitleCues(V.scenes[i], i, out);
-      }
-      return out;
-    }
+    const readSubtitleCues = () => rt.readSubtitleCues(V.scenes);
 
     function capabilityDefinitions() {
       return {

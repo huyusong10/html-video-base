@@ -1,14 +1,19 @@
+import { assertSinglePathComponent } from './lib/media-config.mjs';
+import { lockCourses, mediaPath, subtitleRoot } from './lib/build-files.mjs';
 // 语义词锚硬门禁、五维音画同步校验、bakedLayout 固化与外挂字幕 (.vtt/.srt) 同步工具
 // 用法：node tools/verify-sync.mjs [video-id ...] [--stamp-baked] [--visual] [--strict] [--lang en]
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { ROOT, listVideoIds, loadVideoSandbox, resolveFfmpeg, probeSceneAnchors, getSandboxCfg, isBgmDisabledCfg, isBgmUnbakedCfg, extractRawBgmSrc, isMainModule } from './lib/paths.mjs';
 import { parseCliFlags } from './lib/cli-args.mjs';
 import { writeSubtitleFiles } from './lib/subtitles.mjs';
 import { writeUtf8FileAtomic } from './lib/file-output.mjs';
 import { writePauseReport } from './lib/pause-report.mjs';
-import { spokenInputStatus } from './lib/speech-input.mjs';
+import { spokenInputStatus, voiceLocaleIssue } from './lib/speech-input.mjs';
+import { bakeLayout, bakedLayoutIssues } from './lib/baked-layout.mjs';
+import { checkRecordedTrack } from './lib/build-record.mjs';
 import { auditVideos } from './audit-visual.mjs';
 
 const round3 = n => Math.round(Number(n) * 1000) / 1000;
@@ -53,7 +58,7 @@ function stampSharedVoiceLocaleSubs(videoId, videoDir, V, projectRoot = ROOT) {
     const code = typeof item === 'string' ? item : item && item.code;
     if (!code || code.toLowerCase() === baseLang) continue;
     const { sandbox } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: false, requireTimings: false, lang: code });
-    writeSubtitleFiles(videoDir, sandbox.V, code);
+    writeSubtitleFiles(subtitleRoot(videoDir), sandbox.V, code);
   }
 }
 
@@ -62,22 +67,14 @@ export function stampBakedLayout(videoId, lang = '', projectRoot = ROOT) {
   const V = sandbox.V;
   if (!V.voice) V.voice = {};
   if (lang && !V.voice.lang) V.voice.lang = lang;
-  const bakedLayout = {
-    ...(lang ? { lang } : {}),
-    duration: round3(V.duration),
-    scenes: V.scenes.map(sc => ({
-      start: round3(sc.start),
-      duration: round3(sc.duration),
-      cues: sc.cues.map(c => [round3(c.start), round3(c.end)]),
-    })),
-  };
+  const bakedLayout = bakeLayout(V, lang);
 
   V.voice.subCues = computeSceneSubCuesGrid(V.scenes);
-  if (!bgmRel && V.voice.bgmSrc) {
+  if (!bgmRel && V.voice.bgmSrc && !process.env.HTML_VIDEO_CANDIDATES) {
     fs.rmSync(path.join(videoDir, V.voice.bgmSrc), { force: true });
   }
-  const candBgm = bgmRel ? (V.voice.bgmSrc || bgmRel) : null;
-  if (candBgm && fs.existsSync(path.join(videoDir, candBgm))) V.voice.bgmSrc = candBgm;
+  const candBgm = bgmRel ? (process.env.HTML_VIDEO_CANDIDATES ? bgmRel : V.voice.bgmSrc || bgmRel) : null;
+  if (candBgm && fs.existsSync(mediaPath(path.join(videoDir, candBgm)))) V.voice.bgmSrc = candBgm;
   else delete V.voice.bgmSrc;
   V.voice.bakedLayout = bakedLayout;
 
@@ -89,7 +86,7 @@ export function stampBakedLayout(videoId, lang = '', projectRoot = ROOT) {
     '',
   ].join('\n');
   writeUtf8FileAtomic(timingsPath, out);
-  writeSubtitleFiles(videoDir, V, lang);
+  writeSubtitleFiles(subtitleRoot(videoDir), V, lang);
   if (!lang) stampSharedVoiceLocaleSubs(videoId, videoDir, V, projectRoot);
   console.log(`[${videoId}] Stamped bakedLayout & subtitles -> ${path.relative(projectRoot, timingsPath)} (duration=${bakedLayout.duration}s)`);
 }
@@ -155,25 +152,7 @@ function verifyBakedLayoutMatch(V, voice, videoId, errors) {
     errors.push(`Missing V.voice.bakedLayout in timings.js (run "html-video verify ${videoId} --stamp-baked")`);
     return;
   }
-  if (Math.abs(b.duration - V.duration) > 0.01) {
-    errors.push(`bakedLayout.duration (${b.duration}s) != dynamic V.duration (${V.duration.toFixed(3)}s). Re-build audio!`);
-  }
-  if (!Array.isArray(b.scenes) || b.scenes.length !== V.scenes.length) {
-    errors.push('bakedLayout.scenes length mismatch');
-    return;
-  }
-  for (let si = 0; si < V.scenes.length; si++) {
-    const sc = V.scenes[si], bSc = b.scenes[si];
-    if (Math.abs(sc.start - bSc.start) > 0.01 || Math.abs(sc.duration - bSc.duration) > 0.01) {
-      errors.push(`Scene ${si} drifted from bakedLayout`);
-    }
-    for (let li = 0; li < sc.cues.length; li++) {
-      const c = sc.cues[li], bc = bSc.cues && bSc.cues[li];
-      if (!bc || Math.abs(c.start - bc[0]) > 0.01 || Math.abs(c.end - bc[1]) > 0.01) {
-        errors.push(`S${si}L${li} cue drifted from bakedLayout`);
-      }
-    }
-  }
+  errors.push(...bakedLayoutIssues(V, b));
 }
 
 function collectAbsSfxTimes(V, sc, si, globalEvents) {
@@ -188,17 +167,28 @@ function collectAbsSfxTimes(V, sc, si, globalEvents) {
   ].filter(Number.isFinite);
 }
 
-function rmsInSampleWindow(samples, sr, t0, t1) {
-  const i0 = Math.max(0, Math.floor(t0 * sr));
-  const i1 = Math.min(samples.length, Math.floor(t1 * sr));
-  if (i1 <= i0) return 0;
-  let sum = 0;
-  for (let i = i0; i < i1; i++) sum += samples[i] * samples[i];
-  return Math.sqrt(sum / (i1 - i0));
+// verifyVideo 保留同步返回值。跨进程只传时间窗口和统计结果，不传整轨 PCM。
+function decodeWindows(bin, file, sr, ranges, errors) {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('./lib/audio-windows.mjs', import.meta.url))], {
+    input: JSON.stringify([bin, file, sr, ranges]), encoding: 'utf8',
+    maxBuffer: Math.max(1024 * 1024, ranges.length * 32),
+  });
+  if (result.status === 0) return JSON.parse(result.stdout);
+  errors.push('Failed to decode ' + file + ': ' + (result.error?.message || result.stderr));
+  return null;
 }
 
-function verifyDecodedWaveform(V, cfg, samples, sr, videoId, totalLines, errors) {
-  const actualDur = samples.length / sr;
+function cueRanges(V) {
+  return V.scenes.flatMap(sc => sc.cues.flatMap(cue => {
+    const end = sc.start + cue.end;
+    // 延续原校验的句后 50–220 毫秒静音对照，末句不足部分由解码器按实际长度截断。
+    return [[sc.start + cue.start, end], [end + 0.05, end + 0.22]];
+  }));
+}
+
+function verifyDecodedWaveform(V, cfg, measurement, videoId, totalLines, errors) {
+  const { duration: actualDur, rms } = measurement;
+  let cursor = 0;
   const durDiff = Math.abs(actualDur - V.duration);
   if (durDiff > 0.08) {
     errors.push(`Physical soundtrack duration (${actualDur.toFixed(3)}s) differs from V.duration (${V.duration.toFixed(3)}s)`);
@@ -208,9 +198,8 @@ function verifyDecodedWaveform(V, cfg, samples, sr, videoId, totalLines, errors)
     const sc = V.scenes[si];
     const absSfx = collectAbsSfxTimes(V, sc, si, globalEvents);
     for (let li = 0; li < sc.cues.length; li++) {
-      const absStart = sc.start + sc.cues[li].start, absEnd = sc.start + sc.cues[li].end;
-      const rmsVoice = rmsInSampleWindow(samples, sr, absStart, absEnd);
-      const rmsGap = rmsInSampleWindow(samples, sr, absEnd + 0.05, Math.min(actualDur, absEnd + 0.22));
+      const absEnd = sc.start + sc.cues[li].end;
+      const rmsVoice = rms[cursor++], rmsGap = rms[cursor++];
       const hasGapSfx = absSfx.some(ts => ts >= absEnd - 0.12 && ts <= absEnd + 0.28);
       if (rmsVoice < 0.08) errors.push(`S${si}L${li}: Voice RMS too low (${rmsVoice.toFixed(3)})`);
       else if (!hasGapSfx && rmsGap > 0 && rmsVoice < rmsGap * 1.8) {
@@ -229,15 +218,11 @@ function verifyBgmStem(videoDir, V, cfg, voice, ffmpegBin, errors) {
     return;
   }
   if (!voice.bgmSrc) return;
-  const bgmPath = path.join(videoDir, voice.bgmSrc);
+  const bgmPath = mediaPath(path.join(videoDir, voice.bgmSrc));
   if (!fs.existsSync(bgmPath)) { errors.push(`Missing physical BGM stem: ${bgmPath}`); return; }
-  const sr = 8000;
-  const dec = spawnSync(ffmpegBin, ['-v', 'error', '-i', bgmPath, '-f', 'f32le', '-ac', '1', '-ar', String(sr), '-'], { maxBuffer: 60 * 1024 * 1024 });
-  if (dec.status !== 0 || !dec.stdout || !dec.stdout.byteLength) {
-    errors.push(`Failed to decode BGM stem ${bgmPath} via ffmpeg`);
-    return;
-  }
-  const bgmDur = Math.floor(dec.stdout.byteLength / 4) / sr;
+  const measurement = decodeWindows(ffmpegBin, bgmPath, 8000, [], errors);
+  if (!measurement) return;
+  const bgmDur = measurement.duration;
   if (Math.abs(bgmDur - V.duration) > 0.12) {
     errors.push(`Physical BGM duration (${bgmDur.toFixed(3)}s) differs from V.duration (${V.duration.toFixed(3)}s)`);
   }
@@ -248,16 +233,11 @@ function verifyPhysicalAudio(videoId, videoDir, V, cfg, voice, audioRelFallback,
     verifyBgmStem(videoDir, V, cfg, voice, ffmpegBin, errors);
     return;
   }
-  const audioPath = path.join(videoDir, voice.src || audioRelFallback || 'assets/soundtrack.m4a');
+  const audioPath = mediaPath(path.join(videoDir, voice.src || audioRelFallback || 'assets/soundtrack.m4a'));
   if (!fs.existsSync(audioPath)) { errors.push(`Missing physical audio file: ${audioPath}`); return; }
-  const sr = 16000;
-  const dec = spawnSync(ffmpegBin, ['-v', 'error', '-i', audioPath, '-f', 'f32le', '-ac', '1', '-ar', String(sr), '-'], { maxBuffer: 120 * 1024 * 1024 });
-  if (dec.status !== 0 || !dec.stdout || !dec.stdout.byteLength) {
-    errors.push(`Failed to decode ${audioPath} via ffmpeg`);
-    return;
-  }
-  const samples = new Float32Array(dec.stdout.buffer, dec.stdout.byteOffset, Math.floor(dec.stdout.byteLength / 4));
-  verifyDecodedWaveform(V, cfg, samples, sr, videoId, totalLines, errors);
+  const measurement = decodeWindows(ffmpegBin, audioPath, 16000, cueRanges(V), errors);
+  if (!measurement) return;
+  verifyDecodedWaveform(V, cfg, measurement, videoId, totalLines, errors);
   verifyBgmStem(videoDir, V, cfg, voice, ffmpegBin, errors);
 }
 
@@ -277,6 +257,8 @@ function isVoiceFreeVerified(videoId, videoDir, V, cfg, bgmRel, totalSceneLines,
 
 export function verifySpokenTimings(V, errors) {
   const voice = V.voice || {};
+  const mismatch = voiceLocaleIssue(V, voice);
+  if (mismatch) errors.push(mismatch);
   const status = spokenInputStatus(V, voice);
   const hasUnrecordedOverride = status === 'unrecorded' && V.scenes.some(scene =>
     scene.lines.some((line, index) => line.speechText !== undefined && V._speech.speak(line.text) !== scene.cues[index].spoken));
@@ -292,12 +274,18 @@ export function verifyVideo(videoId, ffmpegBin, lang = '', projectRoot = ROOT) {
   const { sandbox: runtimeSb } = loadVideoSandbox(projectRoot, videoId, { ignoreBaked: false, requireTimings: false, lang });
   const V = dynamicSb.V;
   const cfg = getSandboxCfg(V);
+  // 候选区校验先于新记录提交，不能拿上一次的文件摘要去核对本次候选。
+  if (!process.env.HTML_VIDEO_CANDIDATES) {
+    try { checkRecordedTrack(projectRoot, videoId, lang); }
+    catch (error) { errors.push(error.message); }
+  }
   if (runtimeSb.V.config.pauseReport === true) {
     const report = writePauseReport(projectRoot, videoId, lang, runtimeSb.V);
     console.log(`[${videoId}] Pause report -> ${path.relative(projectRoot, report)}`);
   }
 
   for (const ae of probeSceneAnchors(dynamicSb)) errors.push(`Broken anchor: ${ae}`);
+  for (const issue of dynamicSb.diagnostics) console.warn("Unverified scene probe:", issue);
 
   const totalSceneLines = V.scenes.reduce((acc, sc) => acc + (sc.lines ? sc.lines.length : 0), 0);
   if (isVoiceFreeVerified(videoId, videoDir, V, cfg, bgmRel, totalSceneLines, errors)) return errors;
@@ -334,6 +322,14 @@ function parseVerifyCliArgs(rawInput) {
 async function runVerifyCli() {
   const opts = parseVerifyCliArgs(process.argv.slice(2));
   if (!opts.targetVideos.length) { console.log('No videos found under videos/.'); return; }
+  // 构建子进程已由父进程持锁，独立校验需先恢复上次中断的提交。
+  for (const id of opts.targetVideos) assertSinglePathComponent(id, 'video id');
+  const release = process.env.HTML_VIDEO_CANDIDATES ? null : lockCourses(opts.targetVideos.map(id => path.join(ROOT, 'videos', id)));
+  try { await verifyTargets(opts); }
+  finally { release?.(); }
+}
+
+async function verifyTargets(opts) {
   const ffmpegBin = resolveFfmpeg(ROOT);
   let hasError = false;
 
@@ -353,7 +349,7 @@ async function runVerifyCli() {
     const { errors: vErrs } = await auditVideos(opts.targetVideos, { strict: opts.strictFlag, lang: opts.lang });
     if (vErrs > 0) hasError = true;
   }
-  if (hasError) process.exit(1);
+  if (hasError) process.exitCode = 1;
 }
 
 if (isMainModule(import.meta.url)) await runVerifyCli();

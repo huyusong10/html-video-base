@@ -84,6 +84,7 @@ if (anchorErrors.length > 0) {
   process.exit(1);
 }
 
+for (const issue of sandbox.diagnostics) console.warn("Unverified anchors or media:", issue);
 const ttsCfg = cfg.tts === false ? { enabled: false } : Object.assign({}, cfg.tts || {});
 applyTtsEnvOverrides(ttsCfg);
 
@@ -129,6 +130,7 @@ const cuesPayload = {
   })),
   impacts,
   videoClips: buildVideoClipAudioList(dryClips, V.scenes),
+  fallbackStem: audioRel ? path.join(videoDir, V.voice?.src || audioRel) : null,
   bakedScenes: (V.voice && V.voice.bakedLayout && V.voice.bakedLayout.scenes) || null,
 };
 
@@ -136,7 +138,7 @@ fs.mkdirSync(path.dirname(outLines), { recursive: true });
 fs.mkdirSync(path.dirname(outCues), { recursive: true });
 fs.writeFileSync(outLines, JSON.stringify(linesPayload, null, 2));
 fs.writeFileSync(outCues, JSON.stringify(cuesPayload, null, 2));
-writeSubtitleFiles(videoDir, V, lang);
+if (!process.env.HTML_VIDEO_CANDIDATES) writeSubtitleFiles(videoDir, V, lang);
 
 const nLines = linesPayload.scenes.reduce((a, b) => a + b.length, 0);
 console.log(`[${videoId}${lang ? ':' + lang : ''}] duration=${V.duration.toFixed(1)}s, scenes=${V.scenes.length}, lines=${nLines}`);

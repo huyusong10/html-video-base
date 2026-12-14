@@ -28,7 +28,7 @@ after(() => {
 
 function layoutWithBaked(baked) {
   const sandbox = vm.createContext({ console });
-  for (const name of ['01-registry.js', '02-math.js', '03a-pronunciation.js', '04-timeline.js']) {
+  for (const name of ['01-registry.js', '02-math.js', '03a-pronunciation.js', '03b-scene-locale.js', '04-timeline.js']) {
     vm.runInContext(fs.readFileSync(path.join(PKG_ROOT, 'runtime/base/js/core', name), 'utf8'), sandbox);
   }
   const V = sandbox.V;

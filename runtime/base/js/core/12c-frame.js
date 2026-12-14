@@ -107,7 +107,7 @@
       task.started = true;
       const { frame, state } = task.request;
       timer = setTimeout(() => {
-        timeoutError = new Error(`Preparation timed out after ${source.timeoutMs}ms`);
+        timeoutError = new DOMException(`Preparation timed out after ${source.timeoutMs}ms`, 'TimeoutError');
         abort.abort();
       }, source.timeoutMs);
       return source.prepare(frame, { signal: abort.signal }, state);
@@ -127,8 +127,11 @@
     if (frame !== current) return Promise.reject(abortError());
     if (!prepared) {
       const signal = controller.signal;
-      prepared = Promise.resolve().then(() => activeSources(frame)).then(list =>
+      const attempt = Promise.resolve().then(() => activeSources(frame)).then(list =>
         Promise.all(list.map(source => prepareSource(source, { request: captureRequest(source, frame) }, signal))));
+      // 失败请求不能污染同帧的重试，也不能清空已经切换到的新帧。
+      prepared = attempt;
+      attempt.catch(() => { if (prepared === attempt) prepared = null; });
     }
     return prepared.then(() => {
       if (frame !== current || controller.signal.aborted) throw abortError();
@@ -169,11 +172,19 @@
       return;
     }
     try {
-      // One preparation per source can finish. Replace queued requests with the latest submitted frame.
+      // 每个源只保留一个进行中的预览和最新的待处理帧。
       const active = new Set(activeSources(frame));
       for (const source of previews.keys()) if (!active.has(source)) cancelPreview(source);
       for (const source of active) queuePreview(source, frame);
     } catch (error) { report(error, frame); }
+  }
+
+  function removeSource(source) {
+    if (sources.get(source.id) !== source) return;
+    sources.delete(source.id);
+    cancelPreview(source);
+    for (const pending of source.pending) pending.abort();
+    return source.dispose?.();
   }
 
   V.frameSource = function (definition) {
@@ -185,17 +196,20 @@
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('frameSource timeoutMs must be positive');
     const source = Object.assign({ active: () => true }, definition, { timeoutMs, pending: new Set() });
     sources.set(source.id, source);
-    return () => {
-      if (sources.get(source.id) !== source) return;
-      sources.delete(source.id);
-      cancelPreview(source);
-      for (const pending of source.pending) pending.abort();
-      if (source.dispose) return source.dispose();
-    };
+    return () => removeSource(source);
   };
 
   V.getFrameState = () => current;
   V._rt.frameRuntime = { begin, forScene, prepare, report,
+    abortStartup() {
+      // 启动失败只能重新加载。受管源的初始化和预热独立于帧信号，须注销才能终止。
+      // 清理异常单独报告，不得掩盖启动失败或让失败提示等待第三方 dispose。
+      controller?.abort();
+      for (const source of [...sources.values()]) {
+        try { Promise.resolve(removeSource(source)).catch(error => report(error)); }
+        catch (error) { report(error); }
+      }
+    },
     prepareStartup() {
       return Promise.all(Array.from(sources.values(), source => source.prepareStartup?.()));
     },

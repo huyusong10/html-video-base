@@ -1,5 +1,7 @@
 // 独立静态站点打包器（Static Bundler）：将虚拟 /base/* 运行时与业务视频物化为免 node_modules 的纯静态目录
 // 用法：html-video bundle [video-id ... | --all] [--single] [--out dist]
+import { lockCourses } from './lib/build-files.mjs';
+import { checkDelivery, BUILD_RECORD, fileDigest } from './lib/build-record.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readPageWithPptxDownload } from './lib/pptx-assets.mjs';
@@ -40,10 +42,36 @@ function listCustomBaseOverrides(videosDir) {
   return [...collectRelFiles(customDir)].sort();
 }
 
+function runtimeIdentity(base, version, overrides = []) {
+  const files = ['js/engine.js', 'js/frame-client.js', 'js/gl.js', 'css/base.css'];
+  const hashes = Object.fromEntries(files.map(rel => [rel, fileDigest(path.join(base, rel))]));
+  // 只识别组装器生成的版本声明。任意覆盖代码的真实版本仍以运行时握手为准。
+  const source = fs.readFileSync(path.join(base, 'js/engine.js'), 'utf8');
+  const declared = source.match(/Object\.defineProperty\(V, 'VERSION', \{ value: "([^"]+)"/)?.[1] || null;
+  if (declared !== version) console.warn('Engine version differs: package ' + version + ', declared ' + (declared || 'unknown'));
+  return { declaredEngineVersion: declared, sha256: hashes, requiredOverrides: overrides };
+}
+
+function checkPackageFiles(dir, courseDirs, offline) {
+  for (const course of courseDirs) {
+    for (const rel of readVersionedAssets(course)) {
+      const full = path.join(course, rel);
+      if (!rel.includes('.sha256-' + fileDigest(full).slice(0, 24))) throw new Error('Invalid versioned resource: ' + rel);
+    }
+  }
+  if (!offline) return;
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, OFFLINE_MANIFEST_FILE), 'utf8'));
+  if (JSON.stringify(manifest.files) !== JSON.stringify(collectOfflineEntries(dir))) {
+    throw new Error('Offline manifest does not match final package');
+  }
+}
+
 function writePackageMetadata(outDir, meta) {
   const payload = {
     schemaVersion: 1,
     layout: meta.layout,
+    runtime: meta.runtimeIncluded ? runtimeIdentity(path.join(outDir, 'base'), meta.engineVersion)
+      : { expectedEngineVersion: meta.engineVersion, requiredOverrides: meta.requiredOverrides },
     basePath: 'base/',
     engineVersion: meta.engineVersion,
     protocol: 'html-video-player-v1',
@@ -337,6 +365,20 @@ export function withBundleOutput(outDir, build, projectRoot = ROOT) {
 export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options = {}) {
   const videosDir = path.join(projectRoot, 'videos');
   const srcVideo = resolveVideoSource(videoId, videosDir);
+  return deliver(projectRoot, [videoId], [srcVideo], () => bundleCourse(videoId, outDir, projectRoot, options, videosDir, srcVideo));
+}
+
+const skipBuildRecord = file => path.basename(file) !== BUILD_RECORD;
+
+function deliver(root, ids, sources, write) {
+  const release = lockCourses(sources);
+  try {
+    for (const id of ids) checkDelivery(root, id);
+    return write();
+  } finally { release(); }
+}
+
+function bundleCourse(videoId, outDir, projectRoot, options, videosDir, srcVideo) {
   const targetOut = outDir || path.join(projectRoot, 'dist', videoId);
   const includeRuntime = options.includeRuntime !== false;
   if (!includeRuntime && options.offlinePack) {
@@ -357,7 +399,7 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
     copyIfExists(sharedAssetsDir, path.join(staging, 'assets'));
     copyIfExists(path.join(videosDir, 'themes'), path.join(staging, 'themes'));
     const collisions = isolateCollidingSharedAssets(sharedAssetsDir, path.join(srcVideo, 'assets'), staging);
-    fs.cpSync(srcVideo, staging, { recursive: true, force: true });
+    fs.cpSync(srcVideo, staging, { recursive: true, force: true, filter: skipBuildRecord });
 
     rewriteBundledRefs(srcVideo, staging, collisions, versioned);
     addPptxDownloadMetadata(staging);
@@ -367,6 +409,7 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
       engineVersion: readBasePackageVersion(),
       runtimeIncluded: includeRuntime,
       customBaseOverrides,
+      requiredOverrides: listCustomBaseOverrides(videosDir),
       includesThree: includeThree,
       videos: [videoId],
     });
@@ -379,6 +422,7 @@ export function bundleSingleVideo(videoId, outDir, projectRoot = ROOT, options =
         label: options.label || '',
       });
     }
+    checkPackageFiles(staging, [staging], options.offlinePack);
   }, projectRoot);
   console.log(`✅ Bundled single video '${videoId}' -> ${targetOut}`);
   return targetOut;
@@ -395,7 +439,7 @@ function buildStaticSite(outDir, targets, sources, versioned, includeThree, vide
   const versionedPaths = [];
   for (let i = 0; i < targets.length; i++) {
     const courseDir = path.join(outDir, targets[i]);
-    fs.cpSync(sources[i], courseDir, { recursive: true, force: true });
+    fs.cpSync(sources[i], courseDir, { recursive: true, force: true, filter: skipBuildRecord });
     addPptxDownloadMetadata(courseDir);
     versionedPaths.push(...versionBundleAssets(courseDir, versioned[i]).map(rel => `${targets[i]}/${rel}`));
   }
@@ -416,6 +460,10 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
   const targets = videoIds && videoIds.length ? videoIds : listVideoIds(videosDir);
   if (!targets.length) throw new Error('No videos found under videos/ to bundle.');
   const sources = targets.map(id => resolveVideoSource(id, videosDir));
+  return deliver(projectRoot, targets, sources, () => bundleSite({ sources, targets, projectRoot, outDir, options, videosDir, includeRuntime }));
+}
+
+function bundleSite({ sources, targets, projectRoot, outDir, options, videosDir, includeRuntime }) {
   const versioned = sources.map(readVersionedAssets);
   const includeThree = needsBuiltinThree(
     [...sources, path.join(videosDir, 'themes'), path.join(videosDir, 'assets')],
@@ -429,6 +477,7 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
       engineVersion: readBasePackageVersion(),
       runtimeIncluded: includeRuntime,
       customBaseOverrides,
+      requiredOverrides: listCustomBaseOverrides(videosDir),
       includesThree: includeThree,
       videos: targets,
     });
@@ -441,6 +490,7 @@ export function bundleStaticSite(videoIds, outDir = path.join(ROOT, 'dist'), opt
         label: options.label || '',
       });
     }
+    checkPackageFiles(staging, targets.map(id => path.join(staging,id)), options.offlinePack);
   }, projectRoot);
   console.log(`✅ Bundled ${targets.length} video(s) + standalone runtime -> ${outDir}`);
   return outDir;
@@ -461,6 +511,7 @@ export function exportRuntimeAssets(outDir, options = {}) {
       protocolVersion: 1,
       includesThree: includeThree,
       files,
+      runtime: runtimeIdentity(staging, readBasePackageVersion()),
     };
     fs.writeFileSync(path.join(staging, RUNTIME_METADATA_FILE), JSON.stringify(meta, null, 2) + '\n', 'utf8');
   }, projectRoot);

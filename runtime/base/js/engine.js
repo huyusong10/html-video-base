@@ -115,8 +115,113 @@ function createEmbeddingPolicy(root) {
   });
 }
 const V = root.V = root.V || {};
-Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configurable: true });
+Object.defineProperty(V, 'VERSION', { value: "2.14.0", enumerable: true, configurable: true });
 (V._rt = V._rt || {}).embedding = createEmbeddingPolicy(root);
+function createMediaPolicy() {
+  const BUILTIN_BGM_PRESETS = new Set(['ambient', 'chiptune', 'none', '']);
+
+  function isBgmDisabledCfg(cfg) {
+    if (!cfg || cfg.bgm === false || cfg.bgm === 'none' || cfg.bgmSrc === false) return true;
+    if (cfg.audioSrc === false && cfg.bgm === undefined && !cfg.bgmSrc) return true;
+    const b = cfg.bgm;
+    if (b && typeof b === 'object') {
+      if (b.preset === false || b.preset === 'none') return true;
+      if (b.volume !== undefined && Number(b.volume) <= 0) return true;
+    }
+    return false;
+  }
+
+  function extractRawBgmSrc(cfg) {
+    if (!cfg) return null;
+    if (typeof cfg.bgmSrc === 'string' && cfg.bgmSrc) return cfg.bgmSrc;
+    const b = cfg.bgm;
+    if (b && typeof b === 'object') return typeof b.src === 'string' && b.src ? b.src : null;
+    return typeof b === 'string' && !BUILTIN_BGM_PRESETS.has(b) ? b : null;
+  }
+
+  function resolveRawBgmVol(cfg) {
+    const b = cfg && cfg.bgm;
+    if (b && typeof b === 'object' && b.volume !== undefined) {
+      const v = Number(b.volume);
+      return Number.isFinite(v) ? Math.max(0, v) : 0.18;
+    }
+    return cfg && cfg.bgmSrc ? 1 : 0.18;
+  }
+
+  function isBgmUnbakedCfg(cfg) {
+    const b = cfg && cfg.bgm;
+    return Boolean(b && typeof b === 'object' && b.bake === false && extractRawBgmSrc(cfg));
+  }
+
+  function parseFiniteNonNeg(raw, fallback) {
+    if (raw === undefined) return fallback;
+    const v = Number(raw);
+    return Number.isFinite(v) ? Math.max(0, v) : fallback;
+  }
+
+  function readBgmMeta(cfg) {
+    const b = cfg && typeof cfg.bgm === 'object' ? cfg.bgm : null;
+    const hasDuck = Boolean(b && b.duck !== undefined);
+    const hasLoop = Boolean(b && b.loop !== undefined);
+    return {
+      obj: b,
+      duck: hasDuck ? Number(b.duck) : 0.55,
+      loop: hasLoop ? Boolean(b.loop) : true,
+    };
+  }
+
+  function resolveBgmPresetName(cfg, obj) {
+    if (typeof cfg?.bgm === 'string') return cfg.bgm;
+    return (obj && obj.preset) || 'ambient';
+  }
+
+  // 解析 BGM 构建/混合计划，与 runtime 11-audio.js 和 tools/mix.py 保持一致语义
+  function resolveBgmPlan(cfg) {
+    const { obj, duck, loop } = readBgmMeta(cfg);
+    if (isBgmDisabledCfg(cfg)) return { mode: 'none', src: null, volume: 0, duck, loop };
+    if (isBgmUnbakedCfg(cfg)) return { mode: 'none', src: null, volume: 0, duck: 0, loop };
+    const rawSrc = extractRawBgmSrc(cfg);
+    if (rawSrc) {
+      const defVol = cfg && cfg.bgmSrc ? 1 : 0.18;
+      return { mode: 'file', src: rawSrc, volume: parseFiniteNonNeg(obj?.volume, defVol), duck, loop };
+    }
+    const preset = resolveBgmPresetName(cfg, obj);
+    return { mode: preset, src: null, volume: parseFiniteNonNeg(obj?.volume, 0.16), duck, loop };
+  }
+
+  function clampUnitVolume(val, fallback = 1) {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : fallback;
+  }
+
+  return { clampUnitVolume, isBgmDisabledCfg, extractRawBgmSrc, resolveRawBgmVol, isBgmUnbakedCfg, resolveBgmPlan, readBgmMeta };
+}
+function appendSceneSubtitleCues(scene, sceneIndex, out) {
+  // 与 10-subtitles.js 保持单一真相源：存在精细断句 subCues 时优先导出，否则回退到整句 cues。
+  const list = Array.isArray(scene.subCues) && scene.subCues.length ? scene.subCues : (scene.cues || []);
+  const baseStart = Number(scene.start) || 0;
+  for (let i = 0; i < list.length; i++) {
+    const cue = list[i];
+    if (!cue || !cue.text) continue;
+    out.push({
+      sceneIndex,
+      cueIndex: i,
+      start: baseStart + (Number(cue.start) || 0),
+      end: baseStart + (Number(cue.end) || 0),
+      text: String(cue.text),
+      speaker: cue.speaker || null,
+    });
+  }
+}
+function readSubtitleCues(scenes) {
+  const out = [];
+  for (let i = 0; i < scenes.length; i++) {
+    appendSceneSubtitleCues(scenes[i], i, out);
+  }
+  return out;
+}
+V._rt.media = createMediaPolicy();
+V._rt.readSubtitleCues = readSubtitleCues;
 })(globalThis);
 
 /* core/01-registry.js · 微内核注册表与开放扩展契约（Plugin / Transition / Control / Preset / Layer / Locale） */
@@ -1474,6 +1579,83 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   };
 })(globalThis.V = globalThis.V || {});
 
+/* 场景原始输入及每次排布的语言覆盖，保留回调使用的场景对象。 */
+(function (V) {
+  function getSceneLocaleOverride(sc, si) {
+    const lang = V.getActiveLang();
+    const scenes = lang && V.locales[lang] && V.locales[lang].scenes;
+    if (!scenes) return null;
+    return (sc.id && scenes[sc.id]) || scenes[si] || null;
+  }
+
+  function mergeLocalizedLine(lineObj, scLoc, rawOv) {
+    const patch = typeof rawOv === 'string' ? { text: rawOv } : (rawOv || {});
+    const mergedAnchors = Object.assign({}, lineObj.anchors || {}, scLoc.anchors || {}, patch.anchors || {});
+    const merged = Object.assign({}, lineObj, patch, { anchors: mergedAnchors });
+    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'speechText')) delete merged.speechText;
+    // 多语种各自配音时清理基线 spoken；共用单语配音（sharedVoice）时保留原配音文本。
+    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'spoken') && !(V.isSharedVoice && V.isSharedVoice())) {
+      delete merged.spoken;
+    }
+    return merged;
+  }
+
+  function applyLocaleLine(lineObj, scLoc, li) {
+    if (!scLoc) return lineObj;
+    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
+    if (!rawOv && !scLoc.anchors) return lineObj;
+    return mergeLocalizedLine(lineObj, scLoc, rawOv);
+  }
+
+  const SPEAKER_INHERIT_KEYS = ['voice', 'speed', 'pitch', 'style', 'instructions', 'model', 'provider', 'volume', 'xmlLang'];
+
+  function resolveSpeakerLabel(sp, key) {
+    if (sp.label === false || sp.label === '') return null;
+    return sp.label || sp.name || key;
+  }
+
+  function applySpeakerPreset(lineObj, speakers) {
+    const key = lineObj.speakerId || lineObj.speaker;
+    const raw = key && speakers ? speakers[key] : null;
+    if (!raw) return lineObj;
+    const sp = typeof raw === 'string' ? { voice: raw } : raw;
+    const out = Object.assign({}, lineObj, { speakerId: key, speaker: resolveSpeakerLabel(sp, key) });
+    for (const k of SPEAKER_INHERIT_KEYS) {
+      if (out[k] === undefined && sp[k] !== undefined) out[k] = sp[k];
+    }
+    return out;
+  }
+
+  function buildLocalizedLines(sc, scLoc, speakers) {
+    const locArr = Array.isArray(scLoc) ? scLoc : (scLoc && Array.isArray(scLoc.lines) ? scLoc.lines : null);
+    const count = locArr ? locArr.length : sc._origLines.length;
+    const out = [];
+    for (let li = 0; li < count; li++) {
+      const orig = sc._origLines[li];
+      const baseObj = orig ? (typeof orig === 'string' ? { text: orig } : orig) : { text: '' };
+      out.push(applySpeakerPreset(applyLocaleLine(baseObj, scLoc, li), speakers));
+    }
+    sc.lines = out;
+  }
+
+  function syncSceneLocaleMeta(sc, si, speakers) {
+    // 首次排布同时记录缺省值，不能把上次计算出的时长或译文认作作者输入。
+    if (!Object.hasOwn(sc, '_origLines')) {
+      sc._origLines = (sc.lines || []).slice();
+      sc._origTitle = sc.title;
+      if (sc._explicitDuration === undefined) sc._explicitDuration = typeof sc.duration === 'number' ? sc.duration : null;
+    }
+    const scLoc = getSceneLocaleOverride(sc, si);
+    sc.title = (scLoc && scLoc.title) || sc._origTitle;
+    sc._resolvedCheckpoints = null;
+    sc._resolvedSfx = null;
+    buildLocalizedLines(sc, scLoc, speakers);
+  }
+
+  V._rt.getSceneLocaleOverride = getSceneLocaleOverride;
+  V._rt.syncSceneLocaleMeta = syncSceneLocaleMeta;
+})(globalThis.V);
+
 /* core/04-timeline.js · 时间轴排布、句内语义词锚 (x.at)、多语言覆盖与 30Hz 语音振幅包络采样 */
 (function (V) {
   const { clamp } = V.u;
@@ -1757,32 +1939,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     });
   }
 
-  function getSceneLocaleOverride(sc, si) {
-    const lang = V.getActiveLang();
-    const scenes = lang && V.locales[lang] && V.locales[lang].scenes;
-    if (!scenes) return null;
-    return (sc.id && scenes[sc.id]) || scenes[si] || null;
-  }
-
-  function mergeLocalizedLine(lineObj, scLoc, rawOv) {
-    const patch = typeof rawOv === 'string' ? { text: rawOv } : (rawOv || {});
-    const mergedAnchors = Object.assign({}, lineObj.anchors || {}, scLoc.anchors || {}, patch.anchors || {});
-    const merged = Object.assign({}, lineObj, patch, { anchors: mergedAnchors });
-    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'speechText')) delete merged.speechText;
-    // 多语种各自配音时清理基线 spoken；共用单语配音（sharedVoice）时保留原配音文本。
-    if (merged.text !== lineObj.text && !Object.hasOwn(patch, 'spoken') && !(V.isSharedVoice && V.isSharedVoice())) {
-      delete merged.spoken;
-    }
-    return merged;
-  }
-
-  function applyLocaleLine(lineObj, scLoc, li) {
-    if (!scLoc) return lineObj;
-    const rawOv = Array.isArray(scLoc) ? scLoc[li] : (scLoc.lines && scLoc.lines[li]);
-    if (!rawOv && !scLoc.anchors) return lineObj;
-    return mergeLocalizedLine(lineObj, scLoc, rawOv);
-  }
-
   function buildCueEntry(lineObj, cueStart, cueEnd) {
     return {
       start: cueStart,
@@ -1833,11 +1989,22 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       && bakedScene.cues.every(isBakedCueValid);
   }
 
+  function bakedFallback(baked) {
+    if (!baked) return 'missing';
+    if (V._rt.ignoreBakedLayout) return 'ignored';
+    return isLangBakedMatch(baked) ? 'invalid' : 'locale';
+  }
+
   function isBakedValid(baked) {
     if (!baked || V._rt.ignoreBakedLayout || !isLangBakedMatch(baked)) return false;
     if (!Number.isFinite(baked.duration) || baked.duration <= 0) return false;
     if (!Array.isArray(baked.scenes) || baked.scenes.length !== V.scenes.length) return false;
-    return V.scenes.every((sc, idx) => isBakedSceneValid(sc, baked.scenes[idx]));
+    return V.scenes.every((sc, idx) => {
+      const cur = baked.scenes[idx], prev = baked.scenes[idx - 1];
+      // 逐幕时长和起点分别取整到毫秒，允许相邻端点相差一个舍入单位。
+      return isBakedSceneValid(sc, cur) && (!prev || cur.start + 0.001001 >= prev.start + prev.duration)
+        && cur.start + cur.duration <= baked.duration + 0.001001;
+    });
   }
 
   function resolveCueTiming(bSc, voiceDurs, si, li, lineObj, lt, CPS) {
@@ -1870,51 +2037,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     } else {
       sc.subCues.push(...splitSubCues(lineObj.text, cueStart, cueEnd, lineWords, spokenText).map(s => ({ ...s, speaker })));
     }
-  }
-
-  const SPEAKER_INHERIT_KEYS = ['voice', 'speed', 'pitch', 'style', 'instructions', 'model', 'provider', 'volume', 'xmlLang'];
-
-  function resolveSpeakerLabel(sp, key) {
-    if (sp.label === false || sp.label === '') return null;
-    return sp.label || sp.name || key;
-  }
-
-  function applySpeakerPreset(lineObj, speakers) {
-    const key = lineObj.speakerId || lineObj.speaker;
-    const raw = key && speakers ? speakers[key] : null;
-    if (!raw) return lineObj;
-    const sp = typeof raw === 'string' ? { voice: raw } : raw;
-    const out = Object.assign({}, lineObj, { speakerId: key, speaker: resolveSpeakerLabel(sp, key) });
-    for (const k of SPEAKER_INHERIT_KEYS) {
-      if (out[k] === undefined && sp[k] !== undefined) out[k] = sp[k];
-    }
-    return out;
-  }
-
-  function buildLocalizedLines(sc, scLoc, speakers) {
-    const locArr = Array.isArray(scLoc) ? scLoc : (scLoc && Array.isArray(scLoc.lines) ? scLoc.lines : null);
-    const count = locArr ? locArr.length : sc._origLines.length;
-    const out = [];
-    for (let li = 0; li < count; li++) {
-      const orig = sc._origLines[li];
-      const baseObj = orig ? (typeof orig === 'string' ? { text: orig } : orig) : { text: '' };
-      out.push(applySpeakerPreset(applyLocaleLine(baseObj, scLoc, li), speakers));
-    }
-    sc.lines = out;
-  }
-
-  function syncSceneLocaleMeta(sc, si, speakers) {
-    if (sc._explicitDuration === undefined && typeof sc.duration === 'number' && (!sc.lines || !sc.lines.length)) {
-      sc._explicitDuration = sc.duration;
-    }
-    if (sc._origTitle === undefined) sc._origTitle = sc.title;
-    sc.lines = sc.lines || [];
-    if (!sc._origLines) sc._origLines = sc.lines.slice();
-    const scLoc = getSceneLocaleOverride(sc, si);
-    sc.title = (scLoc && scLoc.title) || sc._origTitle;
-    sc._resolvedCheckpoints = null;
-    sc._resolvedSfx = null;
-    buildLocalizedLines(sc, scLoc, speakers);
   }
 
   function layoutScene(sc, si, t, bSc, voiceInfo, pacing) {
@@ -1983,7 +2105,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   }
 
   function collectSceneChapters(sc, si) {
-    const scLoc = getSceneLocaleOverride(sc, si);
+    const scLoc = V._rt.getSceneLocaleOverride(sc, si);
     const raw = typeof sc.chapters === 'function' ? sc.chapters(makeCtx(sc, si), sc, si) : sc.chapters;
     if (!Array.isArray(raw) || !raw.length) {
       return [{ id: sc.id || null, sceneIndex: si, title: sc.title, lt: 0, start: sc.start, pptAt: sc.pptAt, pptSkip: sc.pptSkip }];
@@ -2029,26 +2151,33 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     return list[0];
   };
 
-  V.layout = function () {
+  // 恢复上次成功语种时复用同一排布算法，避免重新调用刚刚抛错的外部布局钩子。
+  V._rt.rebuildTimeline = function () {
     const cfg = V.getCfg();
     const pacing = getPacing(cfg);
     V._rt.speech = V._rt.factories.createSpeech(cfg);
     const vv = (V.getActiveVoice ? V.getActiveVoice() : V.voice) || {};
     const voiceInfo = { durs: vv.durations || [], subs: resolveVoiceSubCues(vv), words: vv.words || [] };
-    V.scenes.forEach((sc, si) => syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
+    V.scenes.forEach((sc, si) => V._rt.syncSceneLocaleMeta(sc, si, cfg.tts?.speakers));
     const baked = vv.bakedLayout;
     const useBaked = isBakedValid(baked);
-    V.layoutInfo = Object.freeze({ source: useBaked ? 'baked' : 'estimated', gap: pacing.GAP });
+    V.layoutInfo = Object.freeze({ source: useBaked ? 'baked' : 'estimated', gap: pacing.GAP,
+      measured: Boolean(voiceInfo.durs.some(row => row?.some(t => t > 0))),
+      fallback: useBaked ? null : bakedFallback(baked) });
 
     let t = 0;
-    V.scenes.forEach((sc, si) => {
+    // 下一幕的起点沿用上一幕的排布结果，必须按幕序推进。
+    for (const [si, sc] of V.scenes.entries()) {
       t = layoutScene(sc, si, t, useBaked ? baked.scenes[si] : null, voiceInfo, pacing);
-    });
+    }
 
     V.duration = useBaked && typeof baked.duration === 'number' ? baked.duration : Math.max(0.1, t);
     V.totalDuration = V.duration;
     buildChaptersTable();
     collectGlKeyframes();
+  };
+  V.layout = function () {
+    V._rt.rebuildTimeline();
     V.emit('onLayout', { duration: V.duration, scenes: V.scenes, chapters: V.chapters });
   };
 
@@ -2903,11 +3032,17 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   };
 
   function resetSceneSubLayout() {
+    const previous = { buildSubSpec, updateSubTick, sceneScopedSpec, appliedSubSpec };
     buildSubSpec = null;
     updateSubTick = 0;
-    if (!sceneScopedSpec) return;
-    sceneScopedSpec = false;
-    applySubLayout(resolveDefaultSubSpec());
+    if (sceneScopedSpec) {
+      sceneScopedSpec = false;
+      applySubLayout(resolveDefaultSubSpec());
+    }
+    return () => {
+      ({ buildSubSpec, updateSubTick, sceneScopedSpec } = previous);
+      applySubLayout(previous.appliedSubSpec);
+    };
   }
 
   function mountSubSlot(slotEl, factory) {
@@ -3041,42 +3176,509 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     return localizeFallbackMedia(cfg.audioSrc, 'audioSrc') || null;
   }
 
-  function isBgmDisabledInCfg(cfg) {
-    if (!cfg || cfg.bgm === false || cfg.bgm === 'none' || cfg.bgmSrc === false) return true;
-    if (cfg.audioSrc === false && cfg.bgm === undefined && !cfg.bgmSrc) return true;
-    const b = cfg.bgm;
-    if (b && typeof b === 'object') {
-      if (b.preset === false || b.preset === 'none') return true;
-      if (b.volume !== undefined && Number(b.volume) <= 0) return true;
-    }
-    return false;
-  }
-
-  function extractRawBgmSrc(cfg) {
-    if (cfg.bgmSrc) return cfg.bgmSrc;
-    if (cfg.bgm && typeof cfg.bgm === 'object' && cfg.bgm.src) return cfg.bgm.src;
-    if (typeof cfg.bgm === 'string' && cfg.bgm !== 'ambient' && cfg.bgm !== 'chiptune') return cfg.bgm;
-    return null;
-  }
-
-  function resolveRawBgmVolume(cfg) {
-    const b = cfg.bgm;
-    if (b && typeof b === 'object' && b.volume !== undefined) {
-      const v = Number(b.volume);
-      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.18;
-    }
-    return cfg.bgmSrc ? 1 : 0.18;
-  }
+  const { clampUnitVolume, isBgmDisabledCfg, extractRawBgmSrc, resolveRawBgmVol, readBgmMeta, isBgmUnbakedCfg } = V._rt.media;
 
   function resolveBgmTrackSpec(cfg, isRecord) {
-    if (isRecord || isBgmDisabledInCfg(cfg)) return null;
-    if (isVoiceLocaleMatch() && V.voice.bgmSrc) return { src: V.voice.bgmSrc, volume: 1, baked: true, duck: 0 };
+    if (isRecord || isBgmDisabledCfg(cfg)) return null;
+    if (!isBgmUnbakedCfg(cfg) && isVoiceLocaleMatch() && V.voice.bgmSrc) return { src: V.voice.bgmSrc, volume: 1, baked: true, duck: 0 };
     const src = localizeFallbackMedia(extractRawBgmSrc(cfg), 'bgmSrc');
-    const duck = cfg.bgm && typeof cfg.bgm === 'object' && cfg.bgm.duck !== undefined
-      ? clampUnitVolume(cfg.bgm.duck, 0.55) : 0.55;
-    return src ? { src, volume: resolveRawBgmVolume(cfg), baked: false, duck } : null;
+    const duck = clampUnitVolume(readBgmMeta(cfg).duck, 0.55);
+    // HTMLMediaElement.volume 的范围是 0..1，离线混音仍可使用大于 1 的增益。
+    return src ? { src, volume: Math.min(1, resolveRawBgmVol(cfg)), baked: false, duck } : null;
   }
 
+  function hasStartAudio(track) {
+    return !track.seeking && (track.readyState >= 3 ||
+      (track.readyState >= 2 && track.currentTime >= track.duration - 0.02));
+  }
+
+  function waitForStartAudio(track, signal, seekPending = () => false) {
+    return new Promise((resolve, reject) => {
+      const events = ['loadedmetadata', 'canplay', 'seeked', 'error'];
+      function finish(error) {
+        for (const event of events) track.removeEventListener(event, check);
+        signal.removeEventListener('abort', cancel);
+        if (error) reject(error);
+        else resolve();
+      }
+      const cancel = () => finish(signal.reason);
+      function check() {
+        if (track.error) finish(new Error(`Startup audio failed: ${track.currentSrc || track.src}`));
+        else if (!seekPending() && hasStartAudio(track)) finish();
+      }
+      if (signal.aborted) { cancel(); return; }
+      for (const event of events) track.addEventListener(event, check);
+      signal.addEventListener('abort', cancel, { once: true });
+      check();
+    });
+  }
+
+  V._rt.factories.createAudioRuntime = function (hooks) {
+    const { params, isRecord } = hooks;
+    let playbackRate = 1, volume = 1, restoreVolume = 1;
+    let voiceOn = !params.has('novoice'), bgmOn = !params.has('nobgm'), muted = false;
+    let audioBlocked = false, unlockArmed = false, lastUnlockTs = 0;
+    const narration = V._rt.factories.createNarration(hooks, {
+      rate: () => playbackRate, blocked: () => audioBlocked, dispose: disposeAudioEl, markAudioBlocked,
+      unblock() { if (audioBlocked) { audioBlocked = false; hooks.onSoundUI(); } },
+      syncMusic: time => music.keepBgmInSync(time),
+    });
+    const music = V._rt.factories.createMusic(hooks, {
+      rate: () => playbackRate, volume: () => volume, resolveRefTime, dispose: disposeAudioEl, markAudioBlocked,
+      muted: () => isAllMuted() || !bgmOn,
+      voiceActive: () => Boolean(narration.element && voiceOn && !isAllMuted()),
+    });
+
+    function isAllMuted() {
+      if (muted || volume <= 0.001) return true;
+      const activeVoice = narration.element ? voiceOn : (!music.element && voiceOn);
+      const activeBgm = Boolean(music.element) && bgmOn;
+      return !activeVoice && !activeBgm;
+    }
+
+    function syncTrackVolumes() {
+      V._rt.masterVolume = volume;
+      if (narration.element) { try { narration.element.volume = volume; } catch {} }
+      music.syncBgmVolumeAt();
+    }
+
+    function ensureActiveTrack() {
+      const hasActive = (narration.element ? voiceOn : (!music.element && voiceOn)) || (Boolean(music.element) && bgmOn);
+      if (hasActive) return;
+      if (narration.element || !music.element) voiceOn = true;
+      else bgmOn = true;
+    }
+
+    function restoreZeroVolumeIfNeeded() {
+      if (volume > 0.001) return;
+      volume = restoreVolume >= 0.1 ? restoreVolume : 0.5;
+      syncTrackVolumes();
+    }
+
+    function resolveRefTime() {
+      if (narration.target != null) return narration.target;
+      if (narration.element && !narration.element.paused && !audioBlocked && narration.element.readyState >= 1) return narration.element.currentTime;
+      return hooks.getNow();
+    }
+
+    function unlockBlockedAudio() {
+      unlockArmed = false;
+      document.removeEventListener('pointerdown', unlockBlockedAudio, true);
+      document.removeEventListener('keydown', unlockBlockedAudio, true);
+      if (!audioBlocked) return false;
+      audioBlocked = false;
+      lastUnlockTs = performance.now();
+      hooks.onSoundUI();
+      if (hooks.isPlaying()) startPlayback();
+      return true;
+    }
+
+    function armBlockedUnlock() {
+      if (unlockArmed) return;
+      unlockArmed = true;
+      document.addEventListener('pointerdown', unlockBlockedAudio, true);
+      document.addEventListener('keydown', unlockBlockedAudio, true);
+    }
+
+    function markAudioBlocked() {
+      const wasBlocked = audioBlocked;
+      audioBlocked = true;
+      armBlockedUnlock();
+      hooks.onSoundUI();
+      if (!wasBlocked && hooks.onAudioBlocked) hooks.onAudioBlocked();
+    }
+
+    function uiText(key, vars) {
+      return V.uiStr ? V.uiStr(key, vars) : key;
+    }
+
+    function resolveSoundBtnSpec() {
+      const pct = Math.round(volume * 100);
+      if (isAllMuted()) return ['volumeMute', uiText('soundMutedTip')];
+      if (audioBlocked) return ['volumeMute', uiText('soundBlockedTip')];
+      if (music.element && (!narration.element || !voiceOn) && bgmOn) return ['volumeBgm', uiText('soundBgmOnlyTip', { pct })];
+      if (music.element && voiceOn && !bgmOn) return ['volumeVoice', uiText('soundNoBgmTip', { pct })];
+      return [volume < 0.5 ? 'volumeLow' : 'volumeOn', uiText('soundOnTip', { pct })];
+    }
+
+    function emitAndSync() {
+      const allOff = isAllMuted();
+      V._rt.allMuted = allOff;
+      const voiceActive = Boolean(narration.element || !music.element) && !allOff && voiceOn;
+      if (narration.element) narration.element.muted = allOff || !voiceOn;
+      music.syncBgmPlaybackNow();
+      hooks.onSoundUI();
+      V.emit('onSoundChange', {
+        volume,
+        muted: allOff,
+        voiceOn: voiceActive,
+        bgmOn: Boolean(music.element) && !allOff && bgmOn,
+        rawMuted: muted,
+        rawVoiceOn: voiceOn,
+        rawBgmOn: bgmOn,
+      });
+    }
+
+    function setVolume(nextVol) {
+      volume = Math.round(clampUnitVolume(nextVol, volume) * 100) / 100;
+      if (volume > 0.001) {
+        if (volume >= 0.1) restoreVolume = volume;
+        if (muted) muted = false;
+        ensureActiveTrack();
+      }
+      syncTrackVolumes();
+      emitAndSync();
+    }
+
+    function setBgm(on) {
+      bgmOn = Boolean(on);
+      if (bgmOn) { muted = false; restoreZeroVolumeIfNeeded(); }
+      emitAndSync();
+    }
+
+    function setVoice(on) {
+      voiceOn = Boolean(on);
+      if (voiceOn) { muted = false; restoreZeroVolumeIfNeeded(); }
+      emitAndSync();
+    }
+
+    function setMuted(nextMuted) {
+      muted = Boolean(nextMuted);
+      if (!muted) {
+        restoreZeroVolumeIfNeeded();
+        ensureActiveTrack();
+      }
+      emitAndSync();
+    }
+
+    function toggleVoiceFromMenu() {
+      if (isAllMuted()) { muted = false; voiceOn = true; bgmOn = false; restoreZeroVolumeIfNeeded(); emitAndSync(); }
+      else setVoice(!voiceOn);
+    }
+
+    function toggleBgmFromMenu() {
+      if (isAllMuted()) { muted = false; voiceOn = false; bgmOn = true; restoreZeroVolumeIfNeeded(); emitAndSync(); }
+      else setBgm(!bgmOn);
+    }
+
+    function startPlayback() {
+      if (narration.failed) return;
+      audioBlocked = false;
+      narration.start();
+      music.syncBgmPlaybackNow();
+    }
+
+    function pausePlayback() {
+      if (narration.element) narration.element.pause();
+      if (music.element) music.element.pause();
+    }
+
+    function seekTracks(nowVal) {
+      music.seek(nowVal);
+      narration.seek(nowVal);
+    }
+    function setRate(rate) {
+      playbackRate = rate;
+      if (narration.element) narration.element.playbackRate = rate;
+      if (music.element) music.element.playbackRate = rate;
+    }
+
+    function canUseMasterClock() {
+      return Boolean(narration.element && !audioBlocked && !narration.failed);
+    }
+
+    function waitForStartup(signal) {
+      const readyVoice = narration.element && waitForStartAudio(narration.element, signal, () => narration.target != null);
+      const readyBgm = music.element && !music.element.muted && waitForStartAudio(music.element, signal).catch(error => {
+        if (signal.aborted) throw error;
+      });
+      return Promise.all([readyVoice, readyBgm]);
+    }
+
+    function applySavedPrefsDict(savedPrefs) {
+      if (!savedPrefs) return;
+      if (typeof savedPrefs.volume === 'number') volume = clampUnitVolume(savedPrefs.volume, volume);
+      if (typeof savedPrefs.muted === 'boolean') muted = savedPrefs.muted;
+      if (typeof savedPrefs.voice === 'boolean' && !params.has('novoice')) voiceOn = savedPrefs.voice;
+      if (typeof savedPrefs.bgm === 'boolean' && !params.has('nobgm') && !params.has('bgm')) bgmOn = savedPrefs.bgm;
+    }
+
+    function applySavedSoundPrefs(savedPrefs, cfg) {
+      if (cfg && cfg.volume !== undefined) volume = clampUnitVolume(cfg.volume, 1);
+      applySavedPrefsDict(savedPrefs);
+      if (params.has('volume')) volume = clampUnitVolume(params.get('volume'), volume);
+      if (params.has('muted')) muted = params.get('muted') !== '0' && params.get('muted') !== 'false';
+      if (volume >= 0.1) restoreVolume = volume;
+      V._rt.masterVolume = volume;
+    }
+
+    function disposeAudioEl(el) {
+      if (!el) return;
+      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
+    }
+
+    function mountTracksFromCfg(cfg) {
+      narration.mount(resolveAudioSource(cfg, isRecord));
+      if (narration.element) narration.element.muted = isAllMuted() || !voiceOn;
+      music.mount(resolveBgmTrackSpec(cfg, isRecord), readBgmMeta(cfg).loop);
+      syncTrackVolumes();
+      V._rt.allMuted = isAllMuted();
+    }
+
+    function initTracks(cfg, uiCfg, savedPrefs) {
+      if (uiCfg.bgmDefault === false && !params.has('bgm')) bgmOn = false;
+      applySavedSoundPrefs(savedPrefs, cfg);
+      mountTracksFromCfg(cfg);
+    }
+
+    function reloadTracks(cfg) {
+      audioBlocked = false;
+      mountTracksFromCfg(cfg);
+      hooks.onSoundUI();
+    }
+
+    function retry() {
+      narration.retry();
+      syncTrackVolumes();
+    }
+
+    function consumeRecentUnlock() {
+      if (audioBlocked) return unlockBlockedAudio();
+      if (lastUnlockTs > 0 && performance.now() - lastUnlockTs < 450) {
+        lastUnlockTs = 0;
+        return true;
+      }
+      return false;
+    }
+
+    function getState(nowVal) {
+      const allOff = isAllMuted();
+      return {
+        hasAudio: Boolean(narration.element),
+        hasBgm: Boolean(music.element),
+        rawMuted: muted,
+        rawVoiceOn: voiceOn,
+        rawBgmOn: bgmOn,
+        audioBlocked,
+        volume,
+        muted: allOff,
+        voiceOn: Boolean(narration.element || !music.element) && !allOff && voiceOn,
+        bgmOn: Boolean(music.element) && !allOff && bgmOn,
+        audioTime: narration.element ? narration.element.currentTime : null,
+        drift: narration.element && !narration.element.paused && narration.target == null ? Math.abs(narration.element.currentTime - nowVal) : 0,
+        seeking: narration.element ? narration.element.seeking : false,
+        targetSeekTime: narration.target,
+        readyState: narration.element ? narration.element.readyState : 0,
+        audioPaused: narration.element ? narration.element.paused : true,
+      };
+    }
+
+    return {
+      initTracks, reloadTracks, startPlayback, pausePlayback, seekTracks, setRate,
+      dispose() { narration.mount(null); music.mount(null); },
+      setVolume, setBgm, setVoice, setMuted, toggleVoiceFromMenu, toggleBgmFromMenu,
+      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock, unlockBlockedAudio,
+      isAllMuted, resolveSoundBtnSpec, canUseMasterClock,
+      tickMasterClock: narration.tickMasterClock, syncWithWallClock: music.keepBgmInSync,
+      hasBgm: () => Boolean(music.element), hasError: () => narration.failed, retry, getState, waitForStartup,
+    };
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* 讲解轨持有主时钟、待应用寻道和卡顿恢复。切换轨道后旧元素与异步回调失效。 */
+(function (V) {
+  V._rt.factories.createNarration = function (hooks, controls) {
+    let audio = null, masterSource = null, audioFailed = false;
+    let playPending = false, playPendingTs = 0, targetSeekTime = null;
+    let lastAudioSample = -1, lastAudioMoveTs = 0, lastRecoverTs = 0;
+
+    function safePlayAudio() {
+      if (!audio || !hooks.isPlaying() || !audio.paused) return;
+      const nowTs = performance.now();
+      if (playPending && nowTs - playPendingTs < 1500) return;
+      playPending = true;
+      playPendingTs = nowTs;
+      audio.playbackRate = controls.rate();
+      const owner = audio;
+      const p = owner.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (audio !== owner) return;
+          playPending = false;
+          lastAudioMoveTs = performance.now();
+          controls.unblock();
+        }).catch(err => {
+          if (audio !== owner) return;
+          playPending = false;
+          if (err && err.name === 'NotAllowedError') controls.markAudioBlocked();
+        });
+      } else {
+        playPending = false;
+      }
+    }
+
+    function syncAudioBeforePlay() {
+      if (!audio) return;
+      const target = targetSeekTime != null ? targetSeekTime : hooks.getNow();
+      if (Math.abs(audio.currentTime - target) > 0.15) {
+        try { audio.currentTime = target; targetSeekTime = null; hooks.markSeekApplied(target); }
+        catch { targetSeekTime = target; }
+      } else {
+        targetSeekTime = null;
+      }
+      safePlayAudio();
+    }
+
+    function seek(nowVal) {
+      if (!audio) return;
+      lastAudioMoveTs = performance.now();
+      if (audio.readyState >= 1) {
+        try { audio.currentTime = nowVal; targetSeekTime = null; } catch { targetSeekTime = nowVal; }
+      } else {
+        targetSeekTime = nowVal;
+      }
+    }
+    function tryApplyPendingSeek() {
+      if (targetSeekTime == null || !audio || audio.readyState < 1 || audio.seeking) return;
+      const t = targetSeekTime;
+      try {
+        audio.currentTime = t;
+        targetSeekTime = null;
+        lastAudioMoveTs = performance.now();
+        hooks.markSeekApplied(t);
+      } catch {}
+    }
+
+    function recoverStalledAudio(nowTs) {
+      if (!audio || controls.blocked() || nowTs - lastRecoverTs < 2200) return;
+      lastRecoverTs = nowTs;
+      const refT = hooks.getNow();
+      playPending = false;
+      if (audio.readyState === 0 || audio.error) {
+        targetSeekTime = refT;
+        try { audio.load(); } catch {}
+        return;
+      }
+      try { audio.currentTime = refT; } catch {}
+      safePlayAudio();
+    }
+
+    function observeMasterProgress(nowTs) {
+      const cur = audio.currentTime;
+      if (Math.abs(cur - lastAudioSample) > 0.0005) {
+        lastAudioSample = cur;
+        lastAudioMoveTs = nowTs;
+        return cur;
+      }
+      if (lastAudioMoveTs <= 0) lastAudioMoveTs = nowTs;
+      if (nowTs - lastAudioMoveTs < 700) return cur;
+      recoverStalledAudio(nowTs);
+      return null;
+    }
+
+    function tickMasterClock() {
+      const nowTs = performance.now();
+      tryApplyPendingSeek();
+      if (targetSeekTime == null && !audio.paused && !audio.seeking && audio.readyState >= 2) {
+        const cur = observeMasterProgress(nowTs);
+        if (cur != null) controls.syncMusic(cur);
+        return cur;
+      }
+      if (audio.paused && audio.readyState >= 1 && !audio.seeking) safePlayAudio();
+      else if (!audio.seeking && nowTs - lastAudioMoveTs > 1400) recoverStalledAudio(nowTs);
+      return null;
+    }
+
+    let visBound = false;
+    function bindVisibilitySyncOnce() {
+      if (visBound || typeof document === 'undefined') return;
+      visBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden || !hooks.isPlaying() || !audio || audio.paused) return;
+        if (!audio.seeking && targetSeekTime == null && audio.readyState >= 2) hooks.onVisibilitySync(audio.currentTime);
+      });
+    }
+
+    function handleMasterAudioError(el) {
+      if (audio !== el) return;
+      if (!el._errRetried && hooks.isPlaying()) {
+        el._errRetried = true;
+        targetSeekTime = hooks.getNow();
+        playPending = false;
+        try { el.load(); } catch {}
+        return;
+      }
+      audioFailed = true;
+      el.pause();
+      if (!hooks.isRecord) hooks.onSoundUI();
+    }
+
+    function createMasterAudio(src) {
+      masterSource = src;
+      audioFailed = false;
+      bindVisibilitySyncOnce();
+      const el = new Audio();
+      el.preload = 'auto';
+      el.addEventListener('loadedmetadata', () => {
+        if (audio !== el) return;
+        el._errRetried = false;
+        el.playbackRate = controls.rate();
+        const nowVal = hooks.getNow();
+        const target = targetSeekTime != null ? targetSeekTime : (nowVal > 0.05 ? nowVal : null);
+        if (target != null) {
+          try { el.currentTime = target; targetSeekTime = null; hooks.markSeekApplied(target); } catch {}
+        }
+        lastAudioMoveTs = performance.now();
+        if (hooks.isPlaying() && el.paused) safePlayAudio();
+      });
+      el.addEventListener('seeked', () => {
+        if (audio !== el) return;
+        lastAudioMoveTs = performance.now();
+        if (hooks.isPlaying() && el.paused) safePlayAudio();
+      });
+      el.addEventListener('canplay', () => {
+        if (audio !== el) return;
+        tryApplyPendingSeek();
+        if (hooks.isPlaying() && el.paused && !el.seeking) safePlayAudio();
+      });
+      el.addEventListener('stalled', () => { if (audio === el && hooks.isPlaying()) recoverStalledAudio(performance.now()); });
+      el.addEventListener('ended', () => { if (audio === el && hooks.isPlaying() && targetSeekTime == null) hooks.onEnded(); });
+      el.addEventListener('error', () => handleMasterAudioError(el));
+      el.src = src;
+      el.load();
+      return el;
+    }
+
+
+    function mount(src, target = null) {
+      const previous = audio;
+      audio = null;
+      controls.dispose(previous);
+      masterSource = src;
+      audioFailed = playPending = false;
+      lastAudioSample = -1;
+      lastAudioMoveTs = lastRecoverTs = 0;
+      targetSeekTime = target;
+      if (src) audio = createMasterAudio(src);
+    }
+
+    return {
+      get element() { return audio; },
+      get target() { return targetSeekTime; },
+      get failed() { return audioFailed; },
+      mount, seek, tickMasterClock,
+      retry() { if (audioFailed && masterSource) mount(masterSource, hooks.getNow()); },
+      start() {
+        if (audio?.readyState >= 1) syncAudioBeforePlay();
+        // 元数据未到时由当前元素已注册的 loadedmetadata 处理，避免旧元素触发新轨播放。
+      },
+    };
+  };
+})(globalThis.V);
+
+/* 配乐轨独立处理循环、防漂移、淡入淡出和讲解闪避。 */
+(function (V) {
+  const { clampUnitVolume } = V._rt.media;
   function cueVoicePresenceAt(cue, lt) {
     if (lt >= cue.start && lt <= cue.end) return 1;
     if (lt >= cue.start - 0.15 && lt < cue.start) return (lt - (cue.start - 0.15)) / 0.15;
@@ -3128,62 +3730,19 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     return dur && loopOn ? Math.min(diff, Math.max(0, dur - diff)) : diff;
   }
 
-  function clampUnitVolume(val, fallback = 1) {
-    const n = Number(val);
-    return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : fallback;
-  }
 
-  function hasStartAudio(track) {
-    return !track.seeking && (track.readyState >= 3 ||
-      (track.readyState >= 2 && track.currentTime >= track.duration - 0.02));
-  }
-
-  function waitForStartAudio(track, signal, seekPending = () => false) {
-    return new Promise((resolve, reject) => {
-      const events = ['loadedmetadata', 'canplay', 'seeked', 'error'];
-      function finish(error) {
-        for (const event of events) track.removeEventListener(event, check);
-        signal.removeEventListener('abort', cancel);
-        if (error) reject(error);
-        else resolve();
-      }
-      const cancel = () => finish(signal.reason);
-      function check() {
-        if (track.error) finish(new Error(`Startup audio failed: ${track.currentSrc || track.src}`));
-        else if (!seekPending() && hasStartAudio(track)) finish();
-      }
-      if (signal.aborted) { cancel(); return; }
-      for (const event of events) track.addEventListener(event, check);
-      signal.addEventListener('abort', cancel, { once: true });
-      check();
-    });
-  }
-
-  V._rt.factories.createAudioRuntime = function (hooks) {
-    const { params, isRecord } = hooks;
-    let audio = null, bgmAudio = null, playbackRate = 1, bgmLoop = true, bgmIsBaked = false, bgmDuckDepth = 0;
-    let volume = 1, restoreVolume = 1, bgmBaseVolume = 1;
-    let voiceOn = !params.has('novoice'), bgmOn = !params.has('nobgm'), muted = false;
-    let audioBlocked = false, unlockArmed = false, lastUnlockTs = 0;
-    let playPending = false, playPendingTs = 0, bgmPlayPending = false, targetSeekTime = null;
-    let lastAudioSample = -1, lastAudioMoveTs = 0, lastRecoverTs = 0, lastBgmSeekTs = 0;
-    let audioFailed = false, masterSource = null;
-
-    function isAllMuted() {
-      if (muted || volume <= 0.001) return true;
-      const activeVoice = audio ? voiceOn : (!bgmAudio && voiceOn);
-      const activeBgm = Boolean(bgmAudio) && bgmOn;
-      return !activeVoice && !activeBgm;
-    }
+  V._rt.factories.createMusic = function (hooks, controls) {
+    let bgmAudio = null, bgmPlayPending = false, lastBgmSeekTs = 0;
+    let bgmBaseVolume = 1, bgmLoop = true, bgmIsBaked = false, bgmDuckDepth = 0;
 
     function computeEffectiveBgmVol(refT) {
-      if (bgmIsBaked) return clampUnitVolume(bgmBaseVolume * volume, 1);
-      const t = refT != null ? refT : resolveRefTime();
+      if (bgmIsBaked) return clampUnitVolume(bgmBaseVolume * controls.volume(), 1);
+      const t = refT != null ? refT : controls.resolveRefTime();
       const sc = hooks.getCurrentScene ? hooks.getCurrentScene() : null;
       const scFactor = resolveSceneBgmFactor(sc);
-      const voiceActive = Boolean(audio && voiceOn && !isAllMuted());
+      const voiceActive = controls.voiceActive();
       const envFactor = computeLiveBgmEnvelope(t, sc, bgmDuckDepth, voiceActive);
-      return clampUnitVolume(bgmBaseVolume * volume * scFactor * envFactor, 1);
+      return clampUnitVolume(bgmBaseVolume * controls.volume() * scFactor * envFactor, 1);
     }
 
     function syncBgmVolumeAt(refT) {
@@ -3194,92 +3753,20 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       }
     }
 
-    function syncTrackVolumes() {
-      V._rt.masterVolume = volume;
-      if (audio) { try { audio.volume = volume; } catch {} }
-      if (bgmAudio) { try { bgmAudio.volume = computeEffectiveBgmVol(); } catch {} }
-    }
-
-    function ensureActiveTrack() {
-      const hasActive = (audio ? voiceOn : (!bgmAudio && voiceOn)) || (Boolean(bgmAudio) && bgmOn);
-      if (hasActive) return;
-      if (audio || !bgmAudio) voiceOn = true;
-      else bgmOn = true;
-    }
-
-    function restoreZeroVolumeIfNeeded() {
-      if (volume > 0.001) return;
-      volume = restoreVolume >= 0.1 ? restoreVolume : 0.5;
-      syncTrackVolumes();
-    }
-
-    function resolveRefTime() {
-      if (targetSeekTime != null) return targetSeekTime;
-      if (audio && !audio.paused && !audioBlocked && audio.readyState >= 1) return audio.currentTime;
-      return hooks.getNow();
-    }
-
-    function unlockBlockedAudio() {
-      unlockArmed = false;
-      document.removeEventListener('pointerdown', unlockBlockedAudio, true);
-      document.removeEventListener('keydown', unlockBlockedAudio, true);
-      if (!audioBlocked) return false;
-      audioBlocked = false;
-      lastUnlockTs = performance.now();
-      hooks.onSoundUI();
-      if (hooks.isPlaying()) startPlayback();
-      return true;
-    }
-
-    function armBlockedUnlock() {
-      if (unlockArmed) return;
-      unlockArmed = true;
-      document.addEventListener('pointerdown', unlockBlockedAudio, true);
-      document.addEventListener('keydown', unlockBlockedAudio, true);
-    }
-
-    function markAudioBlocked() {
-      const wasBlocked = audioBlocked;
-      audioBlocked = true;
-      armBlockedUnlock();
-      hooks.onSoundUI();
-      if (!wasBlocked && hooks.onAudioBlocked) hooks.onAudioBlocked();
-    }
-
-    function safePlayAudio() {
-      if (!audio || !hooks.isPlaying() || !audio.paused) return;
-      const nowTs = performance.now();
-      if (playPending && nowTs - playPendingTs < 1500) return;
-      playPending = true;
-      playPendingTs = nowTs;
-      audio.playbackRate = playbackRate;
-      const p = audio.play();
-      if (p && typeof p.then === 'function') {
-        p.then(() => {
-          playPending = false;
-          lastAudioMoveTs = performance.now();
-          if (audioBlocked) { audioBlocked = false; hooks.onSoundUI(); }
-        }).catch(err => {
-          playPending = false;
-          if (err && err.name === 'NotAllowedError') markAudioBlocked();
-        });
-      } else {
-        playPending = false;
-      }
-    }
-
     function handleBgmPlayErr(err) {
       bgmPlayPending = false;
-      if (err && err.name === 'NotAllowedError') markAudioBlocked();
+      if (err && err.name === 'NotAllowedError') controls.markAudioBlocked();
     }
 
     function safePlayBgm() {
       if (!bgmAudio || !hooks.isPlaying() || bgmAudio.muted || !bgmAudio.paused || bgmPlayPending) return;
       bgmPlayPending = true;
-      bgmAudio.playbackRate = playbackRate;
-      const p = bgmAudio.play();
+      bgmAudio.playbackRate = controls.rate();
+      const owner = bgmAudio;
+      const p = owner.play();
       if (p && typeof p.then === 'function') {
-        p.then(() => { bgmPlayPending = false; }).catch(handleBgmPlayErr);
+        p.then(() => { if (bgmAudio === owner) bgmPlayPending = false; })
+          .catch(err => { if (bgmAudio === owner) handleBgmPlayErr(err); });
       } else {
         bgmPlayPending = false;
       }
@@ -3300,17 +3787,17 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
 
     function syncBgmPlaybackNow() {
       if (!bgmAudio) return;
-      bgmAudio.muted = isAllMuted() || !bgmOn;
-      bgmAudio.playbackRate = playbackRate;
+      bgmAudio.muted = controls.muted();
+      bgmAudio.playbackRate = controls.rate();
       if (!hooks.isPlaying() || bgmAudio.muted) { bgmAudio.pause(); return; }
-      const refT = resolveRefTime();
+      const refT = controls.resolveRefTime();
       if (bgmAudio.readyState >= 1 && !alignBgmToTime(refT, 0.18)) return;
       syncBgmVolumeAt(refT);
       safePlayBgm();
     }
 
     function keepBgmInSync(masterTime) {
-      if (!bgmAudio || isAllMuted() || !bgmOn || bgmAudio.seeking) return;
+      if (!bgmAudio || controls.muted() || bgmAudio.seeking) return;
       const target = resolveBgmTarget(bgmAudio, masterTime, bgmLoop);
       if (target.ended) {
         if (!bgmAudio.paused) bgmAudio.pause();
@@ -3323,248 +3810,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
         lastBgmSeekTs = nowTs;
         try { bgmAudio.currentTime = target.time; } catch {}
       }
-    }
-
-    function uiText(key, vars) {
-      return V.uiStr ? V.uiStr(key, vars) : key;
-    }
-
-    function resolveSoundBtnSpec() {
-      const pct = Math.round(volume * 100);
-      if (isAllMuted()) return ['volumeMute', uiText('soundMutedTip')];
-      if (audioBlocked) return ['volumeMute', uiText('soundBlockedTip')];
-      if (bgmAudio && (!audio || !voiceOn) && bgmOn) return ['volumeBgm', uiText('soundBgmOnlyTip', { pct })];
-      if (bgmAudio && voiceOn && !bgmOn) return ['volumeVoice', uiText('soundNoBgmTip', { pct })];
-      return [volume < 0.5 ? 'volumeLow' : 'volumeOn', uiText('soundOnTip', { pct })];
-    }
-
-    function emitAndSync() {
-      const allOff = isAllMuted();
-      V._rt.allMuted = allOff;
-      const voiceActive = Boolean(audio || !bgmAudio) && !allOff && voiceOn;
-      if (audio) audio.muted = allOff || !voiceOn;
-      syncBgmPlaybackNow();
-      hooks.onSoundUI();
-      V.emit('onSoundChange', {
-        volume,
-        muted: allOff,
-        voiceOn: voiceActive,
-        bgmOn: Boolean(bgmAudio) && !allOff && bgmOn,
-        rawMuted: muted,
-        rawVoiceOn: voiceOn,
-        rawBgmOn: bgmOn,
-      });
-    }
-
-    function setVolume(nextVol) {
-      volume = Math.round(clampUnitVolume(nextVol, volume) * 100) / 100;
-      if (volume > 0.001) {
-        if (volume >= 0.1) restoreVolume = volume;
-        if (muted) muted = false;
-        ensureActiveTrack();
-      }
-      syncTrackVolumes();
-      emitAndSync();
-    }
-
-    function setBgm(on) {
-      bgmOn = Boolean(on);
-      if (bgmOn) { muted = false; restoreZeroVolumeIfNeeded(); }
-      emitAndSync();
-    }
-
-    function setVoice(on) {
-      voiceOn = Boolean(on);
-      if (voiceOn) { muted = false; restoreZeroVolumeIfNeeded(); }
-      emitAndSync();
-    }
-
-    function setMuted(nextMuted) {
-      muted = Boolean(nextMuted);
-      if (!muted) {
-        restoreZeroVolumeIfNeeded();
-        ensureActiveTrack();
-      }
-      emitAndSync();
-    }
-
-    function toggleVoiceFromMenu() {
-      if (isAllMuted()) { muted = false; voiceOn = true; bgmOn = false; restoreZeroVolumeIfNeeded(); emitAndSync(); }
-      else setVoice(!voiceOn);
-    }
-
-    function toggleBgmFromMenu() {
-      if (isAllMuted()) { muted = false; voiceOn = false; bgmOn = true; restoreZeroVolumeIfNeeded(); emitAndSync(); }
-      else setBgm(!bgmOn);
-    }
-
-    function syncAudioBeforePlay() {
-      if (!audio) return;
-      const target = targetSeekTime != null ? targetSeekTime : hooks.getNow();
-      if (Math.abs(audio.currentTime - target) > 0.15) {
-        try { audio.currentTime = target; targetSeekTime = null; hooks.markSeekApplied(target); }
-        catch { targetSeekTime = target; }
-      } else {
-        targetSeekTime = null;
-      }
-      safePlayAudio();
-    }
-
-    function startPlayback() {
-      if (audioFailed) return;
-      if (bgmAudio && bgmAudio.error) bgmAudio = null;
-      audioBlocked = false;
-      if (audio) {
-        if (audio.readyState >= 1) syncAudioBeforePlay();
-        else audio.addEventListener('loadedmetadata', syncAudioBeforePlay, { once: true });
-      }
-      syncBgmPlaybackNow();
-    }
-
-    function pausePlayback() {
-      if (audio) audio.pause();
-      if (bgmAudio) bgmAudio.pause();
-    }
-
-    function seekTracks(nowVal) {
-      alignBgmToTime(nowVal, 0.02);
-      syncBgmVolumeAt(nowVal);
-      if (!audio) return;
-      lastAudioMoveTs = performance.now();
-      if (audio.readyState >= 1) {
-        try { audio.currentTime = nowVal; targetSeekTime = null; } catch { targetSeekTime = nowVal; }
-      } else {
-        targetSeekTime = nowVal;
-      }
-    }
-
-    function setRate(rate) {
-      playbackRate = rate;
-      if (audio) audio.playbackRate = rate;
-      if (bgmAudio) bgmAudio.playbackRate = rate;
-    }
-
-    function canUseMasterClock() {
-      return Boolean(audio && !audioBlocked && !audioFailed);
-    }
-
-    function waitForStartup(signal) {
-      const narration = audio && waitForStartAudio(audio, signal, () => targetSeekTime != null);
-      const music = bgmAudio && !bgmAudio.muted && waitForStartAudio(bgmAudio, signal).catch(error => {
-        if (signal.aborted) throw error;
-      });
-      return Promise.all([narration, music]);
-    }
-
-    function tryApplyPendingSeek() {
-      if (targetSeekTime == null || !audio || audio.readyState < 1 || audio.seeking) return;
-      const t = targetSeekTime;
-      try {
-        audio.currentTime = t;
-        targetSeekTime = null;
-        lastAudioMoveTs = performance.now();
-        hooks.markSeekApplied(t);
-      } catch {}
-    }
-
-    function recoverStalledAudio(nowTs) {
-      if (!audio || audioBlocked || nowTs - lastRecoverTs < 2200) return;
-      lastRecoverTs = nowTs;
-      const refT = hooks.getNow();
-      playPending = false;
-      if (audio.readyState === 0 || audio.error) {
-        targetSeekTime = refT;
-        try { audio.load(); } catch {}
-        return;
-      }
-      try { audio.currentTime = refT; } catch {}
-      safePlayAudio();
-    }
-
-    function observeMasterProgress(nowTs) {
-      const cur = audio.currentTime;
-      if (Math.abs(cur - lastAudioSample) > 0.0005) {
-        lastAudioSample = cur;
-        lastAudioMoveTs = nowTs;
-        return cur;
-      }
-      if (lastAudioMoveTs <= 0) lastAudioMoveTs = nowTs;
-      if (nowTs - lastAudioMoveTs < 700) return cur;
-      recoverStalledAudio(nowTs);
-      return null;
-    }
-
-    function tickMasterClock() {
-      const nowTs = performance.now();
-      tryApplyPendingSeek();
-      if (targetSeekTime == null && !audio.paused && !audio.seeking && audio.readyState >= 2) {
-        const cur = observeMasterProgress(nowTs);
-        if (cur != null) keepBgmInSync(cur);
-        return cur;
-      }
-      if (audio.paused && audio.readyState >= 1 && !audio.seeking) safePlayAudio();
-      else if (!audio.seeking && nowTs - lastAudioMoveTs > 1400) recoverStalledAudio(nowTs);
-      return null;
-    }
-
-    let visBound = false;
-    function bindVisibilitySyncOnce() {
-      if (visBound || typeof document === 'undefined') return;
-      visBound = true;
-      document.addEventListener('visibilitychange', () => {
-        if (document.hidden || !hooks.isPlaying() || !audio || audio.paused) return;
-        if (!audio.seeking && targetSeekTime == null && audio.readyState >= 2) hooks.onVisibilitySync(audio.currentTime);
-      });
-    }
-
-    function handleMasterAudioError(el) {
-      if (audio !== el) return;
-      if (!el._errRetried && hooks.isPlaying()) {
-        el._errRetried = true;
-        targetSeekTime = hooks.getNow();
-        playPending = false;
-        try { el.load(); } catch {}
-        return;
-      }
-      audioFailed = true;
-      el.pause();
-      if (!isRecord) hooks.onSoundUI();
-    }
-
-    function createMasterAudio(src) {
-      masterSource = src;
-      audioFailed = false;
-      bindVisibilitySyncOnce();
-      const el = new Audio();
-      el.preload = 'auto';
-      el.addEventListener('loadedmetadata', () => {
-        if (audio !== el) return;
-        el._errRetried = false;
-        el.playbackRate = playbackRate;
-        const nowVal = hooks.getNow();
-        const target = targetSeekTime != null ? targetSeekTime : (nowVal > 0.05 ? nowVal : null);
-        if (target != null) {
-          try { el.currentTime = target; targetSeekTime = null; hooks.markSeekApplied(target); } catch {}
-        }
-        lastAudioMoveTs = performance.now();
-        if (hooks.isPlaying() && el.paused) safePlayAudio();
-      });
-      el.addEventListener('seeked', () => {
-        if (audio !== el) return;
-        lastAudioMoveTs = performance.now();
-        if (hooks.isPlaying() && el.paused) safePlayAudio();
-      });
-      el.addEventListener('canplay', () => {
-        if (audio !== el) return;
-        tryApplyPendingSeek();
-        if (hooks.isPlaying() && el.paused && !el.seeking) safePlayAudio();
-      });
-      el.addEventListener('stalled', () => { if (audio === el && hooks.isPlaying()) recoverStalledAudio(performance.now()); });
-      el.addEventListener('ended', () => { if (audio === el && hooks.isPlaying() && targetSeekTime == null) hooks.onEnded(); });
-      el.addEventListener('error', () => handleMasterAudioError(el));
-      el.src = src;
-      el.load();
-      return el;
     }
 
     function handleBgmAudioError(el) {
@@ -3585,15 +3830,15 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       el.preload = 'auto';
       el.loop = bgmLoop;
       el.volume = spec.volume;
-      el.muted = isAllMuted() || !bgmOn;
+      el.muted = controls.muted();
       el.addEventListener('loadedmetadata', () => {
         if (bgmAudio !== el) return;
         el._errRetried = false;
-        el.playbackRate = playbackRate;
+        el.playbackRate = controls.rate();
         el.loop = bgmLoop;
-        const target = resolveBgmTarget(el, resolveRefTime(), bgmLoop);
+        const target = resolveBgmTarget(el, controls.resolveRefTime(), bgmLoop);
         if (target.time > 0.05) { try { el.currentTime = target.time; } catch {} }
-        syncBgmVolumeAt(resolveRefTime());
+        syncBgmVolumeAt(controls.resolveRefTime());
         if (hooks.isPlaying() && !el.muted && el.paused && !target.ended) safePlayBgm();
       });
       el.addEventListener('error', () => handleBgmAudioError(el));
@@ -3602,112 +3847,27 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       return el;
     }
 
-    function applySavedPrefsDict(savedPrefs) {
-      if (!savedPrefs) return;
-      if (typeof savedPrefs.volume === 'number') volume = clampUnitVolume(savedPrefs.volume, volume);
-      if (typeof savedPrefs.muted === 'boolean') muted = savedPrefs.muted;
-      if (typeof savedPrefs.voice === 'boolean' && !params.has('novoice')) voiceOn = savedPrefs.voice;
-      if (typeof savedPrefs.bgm === 'boolean' && !params.has('nobgm') && !params.has('bgm')) bgmOn = savedPrefs.bgm;
-    }
 
-    function applySavedSoundPrefs(savedPrefs, cfg) {
-      if (cfg && cfg.volume !== undefined) volume = clampUnitVolume(cfg.volume, 1);
-      applySavedPrefsDict(savedPrefs);
-      if (params.has('volume')) volume = clampUnitVolume(params.get('volume'), volume);
-      if (params.has('muted')) muted = params.get('muted') !== '0' && params.get('muted') !== 'false';
-      if (volume >= 0.1) restoreVolume = volume;
-      V._rt.masterVolume = volume;
-    }
-
-    function disposeAudioEl(el) {
-      if (!el) return;
-      try { el.pause(); el.removeAttribute('src'); el.load(); } catch {}
-    }
-
-    function mountTracksFromCfg(cfg) {
-      bgmLoop = !(cfg.bgm && typeof cfg.bgm === 'object' && cfg.bgm.loop === false);
-      const audioSrc = resolveAudioSource(cfg, isRecord);
-      audio = audioSrc ? createMasterAudio(audioSrc) : null;
-      if (audio) audio.muted = isAllMuted() || !voiceOn;
-      const bgmSpec = resolveBgmTrackSpec(cfg, isRecord);
+    function mount(bgmSpec, loop) {
+      const previous = bgmAudio;
+      bgmAudio = null;
+      controls.dispose(previous);
+      bgmLoop = loop;
+      lastBgmSeekTs = 0;
+      bgmPlayPending = false;
       bgmBaseVolume = bgmSpec ? bgmSpec.volume : 1;
       bgmIsBaked = Boolean(bgmSpec && bgmSpec.baked);
       bgmDuckDepth = bgmSpec ? bgmSpec.duck : 0;
       bgmAudio = bgmSpec ? createBgmAudio(bgmSpec) : null;
-      syncTrackVolumes();
-      V._rt.allMuted = isAllMuted();
-    }
-
-    function initTracks(cfg, uiCfg, savedPrefs) {
-      if (uiCfg.bgmDefault === false && !params.has('bgm')) bgmOn = false;
-      applySavedSoundPrefs(savedPrefs, cfg);
-      mountTracksFromCfg(cfg);
-    }
-
-    function reloadTracks(cfg) {
-      audioFailed = false;
-      masterSource = null;
-      playPending = false;
-      bgmPlayPending = false;
-      targetSeekTime = null;
-      disposeAudioEl(audio);
-      disposeAudioEl(bgmAudio);
-      audio = null;
-      bgmAudio = null;
-      mountTracksFromCfg(cfg);
-      hooks.onSoundUI();
-    }
-
-    function retry() {
-      if (!audioFailed || !masterSource) return;
-      disposeAudioEl(audio);
-      playPending = false;
-      targetSeekTime = hooks.getNow();
-      audio = createMasterAudio(masterSource);
-      syncTrackVolumes();
-    }
-
-    function consumeRecentUnlock() {
-      if (audioBlocked) return unlockBlockedAudio();
-      if (lastUnlockTs > 0 && performance.now() - lastUnlockTs < 450) {
-        lastUnlockTs = 0;
-        return true;
-      }
-      return false;
-    }
-
-    function getState(nowVal) {
-      const allOff = isAllMuted();
-      return {
-        hasAudio: Boolean(audio),
-        hasBgm: Boolean(bgmAudio),
-        rawMuted: muted,
-        rawVoiceOn: voiceOn,
-        rawBgmOn: bgmOn,
-        audioBlocked,
-        volume,
-        muted: allOff,
-        voiceOn: Boolean(audio || !bgmAudio) && !allOff && voiceOn,
-        bgmOn: Boolean(bgmAudio) && !allOff && bgmOn,
-        audioTime: audio ? audio.currentTime : null,
-        drift: audio && !audio.paused && targetSeekTime == null ? Math.abs(audio.currentTime - nowVal) : 0,
-        seeking: audio ? audio.seeking : false,
-        targetSeekTime,
-        readyState: audio ? audio.readyState : 0,
-        audioPaused: audio ? audio.paused : true,
-      };
     }
 
     return {
-      initTracks, reloadTracks, startPlayback, pausePlayback, seekTracks, setRate,
-      setVolume, setBgm, setVoice, setMuted, toggleVoiceFromMenu, toggleBgmFromMenu,
-      syncSceneVolume: syncTrackVolumes, consumeRecentUnlock, unlockBlockedAudio,
-      isAllMuted, resolveSoundBtnSpec, canUseMasterClock,
-      tickMasterClock, syncWithWallClock: keepBgmInSync,
-      hasBgm: () => Boolean(bgmAudio), hasError: () => audioFailed, retry, getState, waitForStartup,
+      get element() { return bgmAudio; },
+      mount, syncBgmVolumeAt, syncBgmPlaybackNow, keepBgmInSync,
+      seek(time) { alignBgmToTime(time, 0.02); syncBgmVolumeAt(time); },
     };
   };
-})(globalThis.V = globalThis.V || {});
+})(globalThis.V);
 
 /* core/12-prefs-resume.js · 观看偏好（倍速/字幕/声音/配乐）持久化与按需断点续播（默认关闭 resume: false） */
 (function (V) {
@@ -4374,7 +4534,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       task.started = true;
       const { frame, state } = task.request;
       timer = setTimeout(() => {
-        timeoutError = new Error(`Preparation timed out after ${source.timeoutMs}ms`);
+        timeoutError = new DOMException(`Preparation timed out after ${source.timeoutMs}ms`, 'TimeoutError');
         abort.abort();
       }, source.timeoutMs);
       return source.prepare(frame, { signal: abort.signal }, state);
@@ -4394,8 +4554,11 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     if (frame !== current) return Promise.reject(abortError());
     if (!prepared) {
       const signal = controller.signal;
-      prepared = Promise.resolve().then(() => activeSources(frame)).then(list =>
+      const attempt = Promise.resolve().then(() => activeSources(frame)).then(list =>
         Promise.all(list.map(source => prepareSource(source, { request: captureRequest(source, frame) }, signal))));
+      // 失败请求不能污染同帧的重试，也不能清空已经切换到的新帧。
+      prepared = attempt;
+      attempt.catch(() => { if (prepared === attempt) prepared = null; });
     }
     return prepared.then(() => {
       if (frame !== current || controller.signal.aborted) throw abortError();
@@ -4436,11 +4599,19 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       return;
     }
     try {
-      // One preparation per source can finish. Replace queued requests with the latest submitted frame.
+      // 每个源只保留一个进行中的预览和最新的待处理帧。
       const active = new Set(activeSources(frame));
       for (const source of previews.keys()) if (!active.has(source)) cancelPreview(source);
       for (const source of active) queuePreview(source, frame);
     } catch (error) { report(error, frame); }
+  }
+
+  function removeSource(source) {
+    if (sources.get(source.id) !== source) return;
+    sources.delete(source.id);
+    cancelPreview(source);
+    for (const pending of source.pending) pending.abort();
+    return source.dispose?.();
   }
 
   V.frameSource = function (definition) {
@@ -4452,17 +4623,20 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError('frameSource timeoutMs must be positive');
     const source = Object.assign({ active: () => true }, definition, { timeoutMs, pending: new Set() });
     sources.set(source.id, source);
-    return () => {
-      if (sources.get(source.id) !== source) return;
-      sources.delete(source.id);
-      cancelPreview(source);
-      for (const pending of source.pending) pending.abort();
-      if (source.dispose) return source.dispose();
-    };
+    return () => removeSource(source);
   };
 
   V.getFrameState = () => current;
   V._rt.frameRuntime = { begin, forScene, prepare, report,
+    abortStartup() {
+      // 启动失败只能重新加载。受管源的初始化和预热独立于帧信号，须注销才能终止。
+      // 清理异常单独报告，不得掩盖启动失败或让失败提示等待第三方 dispose。
+      controller?.abort();
+      for (const source of [...sources.values()]) {
+        try { Promise.resolve(removeSource(source)).catch(error => report(error)); }
+        catch (error) { report(error); }
+      }
+    },
     prepareStartup() {
       return Promise.all(Array.from(sources.values(), source => source.prepareStartup?.()));
     },
@@ -5913,10 +6087,9 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
 /* core/13b-player-locale.js · 运行时多语种资源按需加载、逻辑进度映射与无损热切换 */
 (function (V) {
   V._rt.factories.createPlayerLocale = function (ctx) {
-    const { S, fn, ui, sandboxState, RECORD, uiText, changed } = ctx;
+    const { S, fn } = ctx;
     const { clamp } = V.u;
     const rt = V._rt;
-    const getUiCfg = rt.ui.getUiCfg;
 
     function loadOptionalScript(src) {
       return new Promise(resolve => {
@@ -5971,9 +6144,20 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       else finalizeLocaleFallback(lang);
     }
 
+    function warnMixedEntry(scripts) {
+      if (!ctx.DEV || !V.scenes.length || !Array.isArray(scripts)) return;
+      const expected = scripts.map(src => new URL(src, document.baseURI).href);
+      const actual = Array.from(document.scripts, tag => tag.src).filter(src => expected.includes(src));
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+        console.warn('Static scripts differ from sceneScripts', { entry: location.pathname, expected, actual,
+          scenes: V.scenes.map((sc, i) => sc.id || i) });
+      }
+    }
+
     async function ensureDynamicBootAssets() {
       if (V.captureVoice && V.voice) V.captureVoice(V.voice);
       const cfg = V.getCfg();
+      warnMixedEntry(cfg.sceneScripts);
       if (V.scenes.length === 0 && Array.isArray(cfg.sceneScripts)) {
         for (const rel of cfg.sceneScripts) await loadOptionalScript(rel);
       }
@@ -6047,7 +6231,10 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     }
 
     async function prepareLocale(target) {
-      if (shouldProbeLocalePack(target)) await loadOptionalScript(`locales/${target}.js`);
+      if (shouldProbeLocalePack(target)) {
+        const loaded = await loadOptionalScript(`locales/${target}.js`);
+        if (!loaded && V.isSharedVoice() && !V.locales[target]) return null;
+      }
       if (V.isSharedVoice && V.isSharedVoice()) {
         return { voice: V.voices._base || V.voice || null, sharedVoice: true };
       }
@@ -6055,74 +6242,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       const cached = V.voices[target] || (!secondary && V.voices._base);
       if (cached) return { voice: cached };
       return fetchLocaleTimingsForTarget(target, secondary);
-    }
-
-    function syncStaticBarLabels(bar, cfg) {
-      const home = bar.querySelector('.ctrl-home');
-      if (home) {
-        home.href = cfg.homeUrl || '';
-        const ht = cfg.homeLabel || uiText('home');
-        home.title = ht;
-        home.setAttribute('aria-label', ht);
-      }
-      const chapTrig = bar.querySelector('.chap-trigger');
-      if (chapTrig) chapTrig.title = uiText('chapTrigger');
-      const chapHd = bar.querySelector('.chap-menu-hd');
-      if (chapHd) chapHd.textContent = uiText('chapHeader');
-      if (ui.mute) ui.mute.setAttribute('aria-label', uiText('soundLabel'));
-      if (ui.toPpt) {
-        const pt = uiText('switchToPpt');
-        ui.toPpt.title = pt;
-        ui.toPpt.setAttribute('aria-label', pt);
-      }
-    }
-
-    function refreshDownloads(bar, cfg, uiCfg) {
-      ui.stopDownloadSync?.();
-      for (const el of bar.querySelectorAll('.ctrl-pptx-download,.pptx-wrap,.ctrl-offline-download')) el.remove();
-      if (V.pptMode) fn.addPptxDownload(bar, cfg, uiCfg);
-      fn.addOfflinePackDownload(bar, uiCfg);
-    }
-
-    function refreshActionLabels() {
-      for (const c of V.controls) {
-        if (!c._el || !c.labelKey) continue;
-        const label = fn.controlLabel(c);
-        c._el.title = label;
-        c._el.setAttribute('aria-label', label);
-        if (!c.icon && !c.render) c._el.textContent = label;
-      }
-    }
-
-    function refreshLocalizedChrome(cfg, uiCfg) {
-      if (ui.retry) ui.retry.textContent = uiText('retryPlayback');
-      fn.syncBufferingText();
-      if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
-      if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
-      fn.syncStartHint(cfg);
-      if (RECORD) return;
-      const bar = ui.bar;
-      if (!bar) return;
-      refreshDownloads(bar, cfg, uiCfg);
-      refreshActionLabels();
-      fn.buildLangMenu(bar);
-      if (V.pptMode && S.pptRt) {
-        S.pptRt.refreshChrome(cfg, uiCfg);
-        fn.syncSubsBtnUI();
-        fn.syncFullUI();
-        return;
-      }
-      syncStaticBarLabels(bar, cfg);
-      ui.track.setAttribute('aria-label', uiText('progressLabel'));
-      ui.track.setAttribute('aria-valuemax', String(V.duration));
-      fn.mountTrackMarks(bar.querySelector('.track'), uiCfg);
-      fn.buildRateMenu(bar, uiCfg);
-      fn.buildChapters(bar);
-      fn.buildSoundMenu(bar);
-      fn.buildSubsMenu();
-      fn.syncRateBtnUI();
-      fn.syncSubsBtnUI();
-      fn.syncFullUI();
     }
 
     function resolveTargetLangCode(nextLang) {
@@ -6143,35 +6262,54 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
         fn.render(S.now, S.idleSec, false);
         return;
       }
-      S.lastSeekTarget = -1;
       fn.seek(resolveMappedPos(pos), true);
     }
 
-    function applyPostLocaleReload(pos, target, shared = false) {
-      if (V.syncDocLangAttrs) V.syncDocLangAttrs();
+    function applyPostLocaleReload(pos, shared) {
       const keepRoot = keepSceneAliveOnLocale(shared);
-      if (!keepRoot) {
-        if (S.current && S.current.root) S.current.root.remove();
-        S.current = null;
-      }
-      V.layout();
+      if (!keepRoot) fn.releaseLocaleScene();
       if (V.pptMode && S.pptRt) S.pptRt.rebuildPages();
-      const cfg = V.getCfg(), uiCfg = getUiCfg(cfg);
+      const cfg = V.getCfg();
       if (cfg.title) document.title = cfg.title;
-      fn.mountHudTicks(uiCfg);
       if (S.audioRt && !V.pptMode && !shared) S.audioRt.reloadTracks(cfg);
       fn.refreshCatalog();
-      refreshLocalizedChrome(cfg, uiCfg);
       syncReloadedLocaleStage(pos, keepRoot);
-      V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
-      const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
-      if (hit) fn.flashOsd(hit.label);
     }
 
-    function pauseMediaForLocaleSwitch(shared) {
-      if (shared) return;
-      if (S.audioRt) S.audioRt.pausePlayback();
-      for (const clip of rt.videoClips) if (clip.pause) clip.pause();
+    function commitLocale(target, prepared) {
+      const pos = captureLogicalPos();
+      const previous = { lang: rt.activeLang, overridden: rt.langOverridden, voice: V.voice, title: document.title };
+      const shared = Boolean(prepared.sharedVoice);
+      let layoutReady = false;
+      try {
+        rt.langOverridden = true;
+        rt.activeLang = target;
+        V.voice = prepared.voice;
+        V.syncDocLangAttrs?.();
+        V.layout();
+        layoutReady = true;
+        applyPostLocaleReload(pos, shared);
+        V.emit('onLocaleChange', { lang: V.getActiveLang(), duration: V.duration });
+        if (!shared) V.resetCheckpoints();
+      } catch (failure) {
+        rt.activeLang = previous.lang;
+        rt.langOverridden = previous.overridden;
+        V.voice = previous.voice;
+        document.title = previous.title;
+        try {
+          V.syncDocLangAttrs?.();
+          rt.rebuildTimeline();
+          // 布局钩子失败时旧根和音轨还在，重建反而会丢失组件状态。已切换的部分才需要重新挂载。
+          if (layoutReady) applyPostLocaleReload(pos, shared);
+        }
+        catch (recovery) {
+          fn.pause();
+          throw new AggregateError([failure, recovery], 'Locale switch and recovery failed: ' + target);
+        }
+        throw failure;
+      }
+      const hit = V.getAvailableLocales ? V.getAvailableLocales().find(x => x.code.toLowerCase() === target.toLowerCase()) : null;
+      if (hit) fn.flashOsd(hit.label);
     }
 
     async function applyLang(nextLang) {
@@ -6180,49 +6318,40 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       if (target === prevLang) return prevLang;
       const shared = Boolean(V.isSharedVoice && V.isSharedVoice());
       // 等待资源时保留用户的播放意图；共用单语配音时仅切换字幕与画布文案，不打断播放中的音频。
-      if (!shared) fn.endScrub();
-      S.localeLoading = true;
-      S.pendingLang = target;
-      changed('locale', 'playback', 'timeline');
       try {
-        pauseMediaForLocaleSwitch(shared);
+        fn.beginLocaleChange(target, shared);
         V.captureVoice(V.voice);
         const prepared = await prepareLocale(target);
         if (!prepared) return prevLang;
-        const pos = captureLogicalPos();
-        rt.langOverridden = true;
-        rt.activeLang = target;
-        V.voice = prepared.voice;
-        if (!shared) V.resetCheckpoints();
-        applyPostLocaleReload(pos, V.getActiveLang(), Boolean(prepared.sharedVoice));
+        commitLocale(target, prepared);
         return V.getActiveLang();
       } finally {
-        S.localeLoading = false;
-        S.pendingLang = null;
-        S.lastTs = performance.now();
-        if (!shared && S.playing && S.audioRt && !S.waitingAssets) S.audioRt.startPlayback();
-        fn.syncPlaybackFrame();
-        changed('locale', 'playback', 'timeline');
+        fn.finishLocaleChange(shared);
       }
     }
 
+    let localeSwitch = Promise.resolve();
     function setLang(nextLang) {
-      const pending = S.localeSwitch.then(() => applyLang(nextLang));
-      S.localeSwitch = pending.catch(() => {});
+      const pending = localeSwitch.then(() => applyLang(nextLang));
+      localeSwitch = pending.catch(() => {});
       return pending;
     }
 
-    Object.assign(fn, { loadOptionalScript, setLang, ensureDynamicBootAssets, refreshLocalizedChrome });
+    Object.assign(fn, { loadOptionalScript, setLang, ensureDynamicBootAssets });
   };
 })(globalThis.V = globalThis.V || {});
 
 /* core/13c-player-chrome.js · 控制栏 DOM、自定义按钮/下载入口、章节/倍速/声音/字幕菜单、进度条拖放与 OSD */
 (function (V) {
   V._rt.factories.createPlayerChrome = function (ctx) {
-    const { S, fn, ui, RECORD, uiText, changed } = ctx;
-    const { clamp, h, toggle } = V.u;
+    const { S, fn, ui, sandboxState, RECORD, uiText } = ctx;
+    const { h, toggle } = V.u;
     const rt = V._rt;
-    const { getUiCfg, makeCtrlIcon, swapBtnIcon, fmtTime, fmtRate } = rt.ui;
+    const { getUiCfg, makeCtrlIcon, swapBtnIcon, fmtRate } = rt.ui;
+
+    const sound = rt.factories.createSoundMenu(ctx, { flashOsd, setOpenMenu });
+    const { syncSoundMenuUI, stepVolumeBy, bindVolumeWheel, positionSoundMenu, buildSoundMenu, isVolumeRange } = sound;
+    const { bindScrubber, mountHudTicks, buildChapters, mountProgress, refreshProgress, syncProgress } = rt.factories.createProgressControls(ctx, setOpenMenu);
 
     function buildCustomControlBtn(c, pos, uiCfg) {
       if (typeof c.render === 'function') return c.render(h, V);
@@ -6391,73 +6520,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     }
     V.flashOsd = flashOsd;
 
-    function syncVolumeSliderUI(st) {
-      const pct = st.muted ? 0 : Math.round(st.volume * 100);
-      if (ui.volRange) {
-        ui.volRange.value = String(pct);
-        ui.volRange.style.setProperty('--vol-pct', pct + '%');
-      }
-      if (ui.volVal) ui.volVal.textContent = pct + '%';
-    }
-
-    function syncSoundLabelsUI(st) {
-      if (ui.volRange) ui.volRange.setAttribute('aria-label', uiText('volAria'));
-      if (ui.soundVoiceTxt) ui.soundVoiceTxt.textContent = uiText('voiceItem');
-      if (ui.soundBgmTxt) ui.soundBgmTxt.textContent = uiText('bgmItem');
-      if (ui.soundMuteTxt) ui.soundMuteTxt.textContent = st.hasBgm ? uiText('muteAllItem') : uiText('muteItem');
-    }
-
-    function syncSoundMenuUI() {
-      if (!S.audioRt) return;
-      changed('audio');
-      const st = S.audioRt.getState(S.now);
-      if (ui.mute) {
-        const icons = getUiCfg(V._cfgSnapshot()).icons;
-        const [key, label] = S.audioRt.resolveSoundBtnSpec();
-        ui.mute.classList.toggle('is-off', st.muted);
-        ui.mute.classList.toggle('is-blocked', Boolean(st.audioBlocked && !st.muted));
-        ui.mute.dataset.soundMode = key;
-        swapBtnIcon(ui.mute, key, icons[key], label);
-      }
-      syncVolumeSliderUI(st);
-      syncSoundLabelsUI(st);
-      if (ui.soundVoice) { ui.soundVoice.hidden = !st.hasBgm; toggle(ui.soundVoice, 'on', st.voiceOn); }
-      if (ui.soundBgm) { ui.soundBgm.hidden = !st.hasBgm; toggle(ui.soundBgm, 'on', st.bgmOn); }
-      if (ui.soundSepBgm) ui.soundSepBgm.hidden = !st.hasBgm;
-      if (ui.soundAllMute) toggle(ui.soundAllMute, 'on', st.muted);
-    }
-
-    function stepVolumeBy(delta, showOsd = true) {
-      if (!S.audioRt) return;
-      const cur = S.audioRt.getState(S.now);
-      const base = cur.muted && cur.volume <= 0.001 ? 0 : cur.volume;
-      const next = Math.round(clamp(base + delta, 0, 1) * 100) / 100;
-      S.audioRt.setVolume(next);
-      if (!showOsd) return;
-      const pct = Math.round(next * 100);
-      flashOsd(pct <= 0 ? uiText('osdMutedZero') : uiText('osdVol', { pct }));
-    }
-
-    function bindVolumeWheel(el) {
-      if (!el || el._wheelBound) return;
-      el._wheelBound = true;
-      el.addEventListener('wheel', e => {
-        if (!e.deltaY) return;
-        e.preventDefault();
-        e.stopPropagation();
-        stepVolumeBy(e.deltaY < 0 ? 0.05 : -0.05, true);
-      }, { passive: false });
-    }
-
-    function positionSoundMenu(bar) {
-      if (!ui.soundMenu || !ui.mute || !bar) return;
-      const barRect = bar.getBoundingClientRect(), btnRect = ui.mute.getBoundingClientRect();
-      if (!barRect.width || !btnRect.width) return;
-      const menuW = ui.soundMenu.offsetWidth || 176;
-      const center = btnRect.left - barRect.left + btnRect.width / 2;
-      ui.soundMenu.style.left = Math.round(clamp(center - menuW / 2, 8, Math.max(8, barRect.width - menuW - 8))) + 'px';
-    }
-
     function restoreMenuFocus(bar, menu) {
       const trigger = {
         chap: '.chap-trigger', rate: '.rate-trigger', lang: '.lang-trigger',
@@ -6507,60 +6569,6 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       ui.rate.title = label;
       ui.rate.setAttribute('aria-label', label);
       if (ui.rate._icoKey !== txt) { ui.rate._icoKey = txt; ui.rate.textContent = txt; }
-    }
-
-    function mountHudTicks(uiCfg) {
-      const hudTrack = document.querySelector('#hud .hud-track');
-      if (!hudTrack) return;
-      hudTrack.querySelectorAll('.hud-tick').forEach(n => n.remove());
-      if (!uiCfg.chapterMarks || V.duration <= 0) return;
-      fn.chaptersList().forEach((ch, i) => {
-        if (i > 0) hudTrack.appendChild(h('i', { class: 'hud-tick', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }));
-      });
-    }
-
-    function mountTrackMarks(track, uiCfg) {
-      if (!track) return;
-      track.querySelectorAll('.mark').forEach(n => n.remove());
-      if (!uiCfg.chapterMarks || V.duration <= 0) return;
-      const refNode = track.querySelector('.thumb');
-      fn.chaptersList().forEach((ch, i) => {
-        if (i <= 0) return;
-        track.insertBefore(h('i', { class: 'mark', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }), refNode);
-      });
-    }
-
-    function bindTrackHoverHint(track) {
-      if (!track) return;
-      const tip = track.querySelector('.track-tip');
-      track.addEventListener('pointermove', e => {
-        if (!tip || V.duration <= 0) return;
-        const rect = track.getBoundingClientRect();
-        const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width));
-        const t = ratio * V.duration, ch = fn.activeChapterAt(t);
-        tip.textContent = ch ? `${String(ch.index + 1).padStart(2, '0')} ${ch.title}  ${fmtTime(t)}` : fmtTime(t);
-        const half = (tip.offsetWidth || 96) / 2;
-        tip.style.left = `${Math.round(clamp(ratio * rect.width, half, Math.max(half, rect.width - half)))}px`;
-        tip.classList.add('is-show');
-      });
-      const hideTip = () => { if (tip) tip.classList.remove('is-show'); };
-      track.addEventListener('pointerleave', hideTip);
-      track.addEventListener('pointercancel', hideTip);
-    }
-
-    function buildChapters(bar) {
-      const list = bar.querySelector('.chap-list'), trig = bar.querySelector('.chap-trigger');
-      ui.chapLabel = bar.querySelector('.chap-cur-txt');
-      if (!list || !trig) return;
-      ui.lastChapter = -1;
-      list.innerHTML = '';
-      ui.chapItems = S.catalog.chapters.map((sc, i) => {
-        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(i + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, fmtTime(sc.start)));
-        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); fn.selectChapter(i); if (!e.detail) trig.focus(); };
-        list.appendChild(item);
-        return item;
-      });
-      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
     }
 
     function buildRateMenu(bar, uiCfg) {
@@ -6615,67 +6623,12 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       renderLangMenuItems(bar, menu, trig, locales, active);
     }
 
-    function buildSoundMenu(bar) {
-      const menu = bar.querySelector('.sound-menu');
-      ui.soundMenu = menu;
-      if (!menu) return;
-      menu.innerHTML = '';
-      ui.volRange = h('input', { class: 'sound-vol-range', type: 'range', min: '0', max: '100', step: '1', value: '100', 'aria-label': uiText('volAria') });
-      ui.volVal = h('span', { class: 'sound-vol-val' }, '100%');
-      const volRow = h('div', { class: 'sound-vol-row' }, ui.volRange, ui.volVal);
-      volRow.onclick = e => e.stopPropagation();
-      ui.volRange.oninput = () => V.player.audio.setVolume(Number(ui.volRange.value) / 100);
-      ui.soundVoiceTxt = h('span', null, uiText('voiceItem'));
-      ui.soundBgmTxt = h('span', null, uiText('bgmItem'));
-      ui.soundVoice = h('div', { class: 'sound-item', 'data-sound': 'voice' }, ui.soundVoiceTxt, h('i', null, '✓'));
-      ui.soundBgm = h('div', { class: 'sound-item', 'data-sound': 'bgm' }, ui.soundBgmTxt, h('i', null, '✓'));
-      ui.soundSepBgm = h('div', { class: 'sound-sep' });
-      ui.soundMuteTxt = h('span', null, uiText('muteAllItem'));
-      ui.soundAllMute = h('div', { class: 'sound-item', 'data-sound': 'mute' }, ui.soundMuteTxt, h('i', null, '✓'));
-      ui.soundVoice.onclick = e => { e.stopPropagation(); V.player.audio.toggleVoice(); };
-      ui.soundBgm.onclick = e => { e.stopPropagation(); V.player.audio.toggleBgm(); };
-      ui.soundAllMute.onclick = e => { e.stopPropagation(); S.audioRt.setMuted(!S.audioRt.isAllMuted()); };
-      menu.append(volRow, h('div', { class: 'sound-sep' }), ui.soundVoice, ui.soundBgm, ui.soundSepBgm, ui.soundAllMute);
-      bindVolumeWheel(menu);
-      syncSoundMenuUI();
-    }
-
     function bindMenuAutoClose(bar) {
       const wrapSels = ['.chap-wrap', '.rate-wrap', '.lang-wrap', '.pptx-wrap', '.subs-wrap'];
       addEventListener('pointerdown', e => {
         const inMenuWrap = wrapSels.some(sel => bar.querySelector(sel)?.contains(e.target));
-        const inSound = ui.mute?.contains(e.target) || ui.soundMenu?.contains(e.target);
+        const inSound = sound.contains(e.target);
         if (!inMenuWrap && !inSound) setOpenMenu(bar, '');
-      });
-    }
-
-    function bindScrubber(el) {
-      if (!el) return;
-      el.addEventListener('pointerdown', e => {
-        if (S.scrubbing || S.localeLoading) return;
-        e.stopPropagation();
-        e.preventDefault();
-        const startX = e.clientX;
-        let dragged = false;
-        const toTime = cx => clamp((cx - el.getBoundingClientRect().left) / Math.max(1, el.getBoundingClientRect().width)) * V.duration;
-        const gesture = fn.beginScrub(toTime(e.clientX));
-        el.setPointerCapture?.(e.pointerId);
-        const listeners = new AbortController(), options = { signal: listeners.signal };
-        const up = () => {
-          listeners.abort();
-          if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-          fn.endScrub(S.now, gesture);
-        };
-        const onEnd = ev => { if (ev.pointerId === e.pointerId) up(); };
-        addEventListener('pointermove', ev => {
-          if (ev.pointerId !== e.pointerId || (!dragged && Math.abs(ev.clientX - startX) < 3)) return;
-          dragged = true;
-          fn.previewScrub(toTime(ev.clientX), gesture);
-        }, options);
-        addEventListener('pointerup', onEnd, options);
-        addEventListener('pointercancel', onEnd, options);
-        addEventListener('blur', up, options);
-        document.addEventListener('visibilitychange', () => { if (document.hidden) up(); }, options);
       });
     }
 
@@ -6751,33 +6704,18 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     }
 
     function buildUI(uiCfg) {
-      const bar = ui.bar, track = bar.querySelector('.track');
-      ui.track = track;
-      track.setAttribute('aria-valuemax', String(V.duration));
-      track.onkeydown = e => {
-        if (e.ctrlKey || e.metaKey || e.altKey) return;
-        const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
-        if (direction) fn.seekDeltaShortcut(direction * (e.shiftKey ? 1 : 5));
-        else if (e.key === 'Home' || e.key === 'End') fn.seek(e.key === 'Home' ? 0 : V.duration, true);
-        else return;
-        e.preventDefault();
-      };
+      const bar = ui.bar;
+      mountProgress(bar, uiCfg);
       ui.play = bar.querySelector('[data-act=play]');
-      ui.fill = bar.querySelector('.fill');
-      ui.thumb = bar.querySelector('.thumb');
-      ui.time = bar.querySelector('.time');
       ui.rate = bar.querySelector('[data-act=rate]');
       ui.subs = bar.querySelector('[data-act=subs]');
       ui.subsMenu = bar.querySelector('.subs-menu');
-      ui.mute = bar.querySelector('[data-act=mute]');
+      sound.mountMute(bar);
       ui.toPpt = bar.querySelector('[data-act=to-ppt]');
       ui.webfull = bar.querySelector('[data-act=webfull]');
       ui.full = bar.querySelector('[data-act=full]');
 
       ui.play.onclick = () => (S.playing ? V.player.playback.pause() : V.player.playback.play());
-      mountTrackMarks(track, uiCfg);
-      bindScrubber(track);
-      bindTrackHoverHint(track);
       buildChapters(bar);
       buildRateMenu(bar, uiCfg);
       buildLangMenu(bar);
@@ -6789,20 +6727,201 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       syncRateBtnUI();
       syncSubsBtnUI();
       syncSoundMenuUI();
-      bindVolumeWheel(ui.mute);
-      ui.mute.onclick = e => {
-        e.stopPropagation();
-        if (S.audioRt && S.audioRt.consumeRecentUnlock && S.audioRt.consumeRecentUnlock()) {
-          flashOsd(uiText('osdVol', { pct: Math.round(S.audioRt.getState(S.now).volume * 100) }));
-          return;
-        }
-        setOpenMenu(bar, bar.dataset.menu === 'sound' ? '' : 'sound');
-      };
       if (ui.toPpt) ui.toPpt.onclick = e => { e.stopPropagation(); V.player.presentation.setMode('ppt'); };
       addOfflinePackDownload(bar, uiCfg);
       if (ui.webfull) ui.webfull.onclick = () => fn.setWebFull(!S.webFull);
       ui.full.onclick = fn.toggleOsFull;
       if (fn.stageInput('shortcuts')) fn.bindKeyboard(bar);
+    }
+
+    function updateUI() {
+      if (V.pptMode && S.pptRt) { S.pptRt.syncUI(); return; }
+      if (!ui.play) return;
+      syncProgress();
+      syncPlayBtnUI();
+      V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
+    }
+
+    function syncStaticBarLabels(bar, cfg) {
+      const home = bar.querySelector('.ctrl-home');
+      if (home) {
+        home.href = cfg.homeUrl || '';
+        const ht = cfg.homeLabel || uiText('home');
+        home.title = ht;
+        home.setAttribute('aria-label', ht);
+      }
+      const chapTrig = bar.querySelector('.chap-trigger');
+      if (chapTrig) chapTrig.title = uiText('chapTrigger');
+      const chapHd = bar.querySelector('.chap-menu-hd');
+      if (chapHd) chapHd.textContent = uiText('chapHeader');
+      if (ui.toPpt) {
+        const pt = uiText('switchToPpt');
+        ui.toPpt.title = pt;
+        ui.toPpt.setAttribute('aria-label', pt);
+      }
+    }
+
+    function refreshDownloads(bar, cfg, uiCfg) {
+      ui.stopDownloadSync?.();
+      for (const el of bar.querySelectorAll('.ctrl-pptx-download,.pptx-wrap,.ctrl-offline-download')) el.remove();
+      if (V.pptMode) addPptxDownload(bar, cfg, uiCfg);
+      addOfflinePackDownload(bar, uiCfg);
+    }
+
+    function refreshActionLabels() {
+      for (const c of V.controls) {
+        if (!c._el || !c.labelKey) continue;
+        const label = fn.controlLabel(c);
+        c._el.title = label;
+        c._el.setAttribute('aria-label', label);
+        if (!c.icon && !c.render) c._el.textContent = label;
+      }
+    }
+
+    function refreshLocalizedChrome(cfg, uiCfg) {
+      mountHudTicks(uiCfg);
+      if (ui.retry) ui.retry.textContent = uiText('retryPlayback');
+      syncBufferingText();
+      if (sandboxState.txtEl && !sandboxState.active) sandboxState.txtEl.textContent = uiText('sandboxActive');
+      if (sandboxState.backEl) sandboxState.backEl.textContent = uiText('sandboxBack');
+      syncStartHint(cfg);
+      if (RECORD) return;
+      const bar = ui.bar;
+      if (!bar) return;
+      refreshDownloads(bar, cfg, uiCfg);
+      refreshActionLabels();
+      buildLangMenu(bar);
+      if (V.pptMode && S.pptRt) {
+        S.pptRt.refreshChrome(cfg, uiCfg);
+        syncSubsBtnUI();
+        fn.syncFullUI();
+        return;
+      }
+      syncStaticBarLabels(bar, cfg);
+      refreshProgress(uiCfg);
+      buildRateMenu(bar, uiCfg);
+      buildChapters(bar);
+      buildSoundMenu(bar);
+      buildSubsMenu();
+      syncRateBtnUI();
+      syncSubsBtnUI();
+      fn.syncFullUI();
+    }
+
+    function observeChrome(player) {
+      // 与宿主使用同一个提交后的快照。等待、取消或回滚时，不能用尚未生效的语言重建菜单。
+      let lang = player.locale.getSnapshot().code;
+      return player.locale.subscribe(({ code, pending }) => {
+        if (pending || code === lang) return;
+        lang = code;
+        const cfg = V.getCfg();
+        refreshLocalizedChrome(cfg, getUiCfg(cfg));
+      });
+    }
+
+    function syncSpeed() {
+      syncRateBtnUI();
+      syncRateMenuSelection();
+    }
+
+    Object.assign(fn, {
+      renderCustomControls, observeChrome, buildControlsBar, syncStartHint,
+      syncBufferingText, scheduleUiHide, flashUi, flashOsd, syncSoundMenuUI, stepVolumeBy,
+      positionSoundMenu, setOpenMenu, syncSpeed, bindScrubber, mountHudTicks,
+      bindMenuAutoClose, isVolumeRange, syncSubsBtnUI, buildSubsMenuSelection, buildPptUI, buildUI, updateUI,
+    });
+  };
+})(globalThis.V = globalThis.V || {});
+
+/* 进度条和章节列表共用时间边界，控件自行保留上次呈现值。 */
+(function (V) {
+  V._rt.factories.createProgressControls = function ({ S, fn, uiText }, setOpenMenu) {
+    const { clamp, h, toggle } = V.u;
+    const { fmtTime } = V._rt.ui;
+    const ui = {};
+
+    function mountHudTicks(uiCfg) {
+      const hudTrack = document.querySelector('#hud .hud-track');
+      if (!hudTrack) return;
+      hudTrack.querySelectorAll('.hud-tick').forEach(n => n.remove());
+      if (!uiCfg.chapterMarks || V.duration <= 0) return;
+      fn.chaptersList().forEach((ch, i) => {
+        if (i > 0) hudTrack.appendChild(h('i', { class: 'hud-tick', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }));
+      });
+    }
+
+    function mountTrackMarks(track, uiCfg) {
+      if (!track) return;
+      track.querySelectorAll('.mark').forEach(n => n.remove());
+      if (!uiCfg.chapterMarks || V.duration <= 0) return;
+      const refNode = track.querySelector('.thumb');
+      fn.chaptersList().forEach((ch, i) => {
+        if (i <= 0) return;
+        track.insertBefore(h('i', { class: 'mark', style: `left:${((ch.start / V.duration) * 100).toFixed(3)}%` }), refNode);
+      });
+    }
+
+    function bindTrackHoverHint(track) {
+      if (!track) return;
+      const tip = track.querySelector('.track-tip');
+      track.addEventListener('pointermove', e => {
+        if (!tip || V.duration <= 0) return;
+        const rect = track.getBoundingClientRect();
+        const ratio = clamp((e.clientX - rect.left) / Math.max(1, rect.width));
+        const t = ratio * V.duration, ch = fn.activeChapterAt(t);
+        tip.textContent = ch ? `${String(ch.index + 1).padStart(2, '0')} ${ch.title}  ${fmtTime(t)}` : fmtTime(t);
+        const half = (tip.offsetWidth || 96) / 2;
+        tip.style.left = `${Math.round(clamp(ratio * rect.width, half, Math.max(half, rect.width - half)))}px`;
+        tip.classList.add('is-show');
+      });
+      const hideTip = () => { if (tip) tip.classList.remove('is-show'); };
+      track.addEventListener('pointerleave', hideTip);
+      track.addEventListener('pointercancel', hideTip);
+    }
+
+    function buildChapters(bar) {
+      const list = bar.querySelector('.chap-list'), trig = bar.querySelector('.chap-trigger');
+      ui.chapLabel = bar.querySelector('.chap-cur-txt');
+      if (!list || !trig) return;
+      ui.lastChapter = -1;
+      list.innerHTML = '';
+      ui.chapItems = S.catalog.chapters.map((sc, i) => {
+        const item = h('button', { type: 'button', class: 'chap-item' }, h('em', null, String(i + 1).padStart(2, '0')), h('span', { class: 'chap-it-title' }, sc.title), h('small', null, fmtTime(sc.start)));
+        item.onclick = e => { e.stopPropagation(); setOpenMenu(bar, ''); fn.selectChapter(i); if (!e.detail) trig.focus(); };
+        list.appendChild(item);
+        return item;
+      });
+      trig.onclick = e => { e.stopPropagation(); setOpenMenu(bar, bar.dataset.menu === 'chap' ? '' : 'chap'); };
+    }
+
+    function bindScrubber(el) {
+      if (!el) return;
+      el.addEventListener('pointerdown', e => {
+        if (S.scrubbing || S.localeLoading) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const startX = e.clientX;
+        let dragged = false;
+        const toTime = cx => clamp((cx - el.getBoundingClientRect().left) / Math.max(1, el.getBoundingClientRect().width)) * V.duration;
+        const gesture = fn.beginScrub(toTime(e.clientX));
+        el.setPointerCapture?.(e.pointerId);
+        const listeners = new AbortController(), options = { signal: listeners.signal };
+        const up = () => {
+          listeners.abort();
+          if (el.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+          fn.endScrub(S.now, gesture);
+        };
+        const onEnd = ev => { if (ev.pointerId === e.pointerId) up(); };
+        addEventListener('pointermove', ev => {
+          if (ev.pointerId !== e.pointerId || (!dragged && Math.abs(ev.clientX - startX) < 3)) return;
+          dragged = true;
+          fn.previewScrub(toTime(ev.clientX), gesture);
+        }, options);
+        addEventListener('pointerup', onEnd, options);
+        addEventListener('pointercancel', onEnd, options);
+        addEventListener('blur', up, options);
+        document.addEventListener('visibilitychange', () => { if (document.hidden) up(); }, options);
+      });
     }
 
     function syncProgressUI() {
@@ -6820,8 +6939,34 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       }
     }
 
-    function updateUI() {
-      if (V.pptMode && S.pptRt) { S.pptRt.syncUI(); return; }
+
+    function mountProgress(bar, uiCfg) {
+      const track = bar.querySelector('.track');
+      ui.track = track;
+      track.setAttribute('aria-valuemax', String(V.duration));
+      track.onkeydown = e => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+        if (direction) fn.seekDeltaShortcut(direction * (e.shiftKey ? 1 : 5));
+        else if (e.key === 'Home' || e.key === 'End') fn.seek(e.key === 'Home' ? 0 : V.duration, true);
+        else return;
+        e.preventDefault();
+      };
+      ui.fill = bar.querySelector('.fill');
+      ui.thumb = bar.querySelector('.thumb');
+      ui.time = bar.querySelector('.time');
+      mountTrackMarks(track, uiCfg);
+      bindScrubber(track);
+      bindTrackHoverHint(track);
+    }
+
+    function refreshProgress(uiCfg) {
+      ui.track.setAttribute('aria-label', uiText('progressLabel'));
+      ui.track.setAttribute('aria-valuemax', String(V.duration));
+      mountTrackMarks(ui.track, uiCfg);
+    }
+
+    function syncProgress() {
       if (!ui.fill) return;
       syncProgressUI();
       const time = fmtTime(S.now) + ' / ' + fmtTime(V.duration);
@@ -6830,23 +6975,138 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       const title = curCh ? curCh.title : (S.current && S.current.title);
       const chapter = title ? `${String(idx + 1).padStart(2, '0')} ${title}` : '';
       if (ui.chapLabel && ui.chapLabel.textContent !== chapter) ui.chapLabel.textContent = chapter;
-      syncPlayBtnUI();
       if (ui.chapItems && ui.lastChapter !== idx) {
         ui.chapItems.forEach((it, i) => toggle(it, 'on', i === idx));
         ui.lastChapter = idx;
       }
-      V.controls.forEach(c => { if (typeof c.sync === 'function') c.sync(c._el, V); });
     }
 
-    Object.assign(fn, {
-      renderCustomControls, addPptxDownload, addOfflinePackDownload, buildControlsBar, syncStartHint,
-      syncBufferingText, scheduleUiHide, flashUi, flashOsd, syncSoundMenuUI, stepVolumeBy, bindVolumeWheel,
-      positionSoundMenu, setOpenMenu, syncRateMenuSelection, syncRateBtnUI, mountHudTicks, mountTrackMarks,
-      buildChapters, buildRateMenu, buildLangMenu, buildSoundMenu, bindMenuAutoClose, bindScrubber, syncPlayBtnUI,
-      syncSubsBtnUI, buildSubsMenu, buildSubsMenuSelection, buildPptUI, buildUI, updateUI,
-    });
+    // 外部控制模式不创建底栏，舞台仍需独立绑定顶部进度条的拖动手势。
+    return { bindScrubber, mountHudTicks, buildChapters, mountProgress, refreshProgress, syncProgress };
   };
-})(globalThis.V = globalThis.V || {});
+})(globalThis.V);
+
+/* 音量与音轨菜单独占元素引用，换语言时重新绑定菜单内容。 */
+(function (V) {
+  V._rt.factories.createSoundMenu = function ({ S, uiText, changed }, { flashOsd, setOpenMenu }) {
+    const { clamp, h, toggle } = V.u;
+    const { getUiCfg, swapBtnIcon } = V._rt.ui;
+    const ui = {};
+
+    function syncVolumeSliderUI(st) {
+      const pct = st.muted ? 0 : Math.round(st.volume * 100);
+      if (ui.volRange) {
+        ui.volRange.value = String(pct);
+        ui.volRange.style.setProperty('--vol-pct', pct + '%');
+      }
+      if (ui.volVal) ui.volVal.textContent = pct + '%';
+    }
+
+    function syncSoundLabelsUI(st) {
+      if (ui.volRange) ui.volRange.setAttribute('aria-label', uiText('volAria'));
+      if (ui.soundVoiceTxt) ui.soundVoiceTxt.textContent = uiText('voiceItem');
+      if (ui.soundBgmTxt) ui.soundBgmTxt.textContent = uiText('bgmItem');
+      if (ui.soundMuteTxt) ui.soundMuteTxt.textContent = st.hasBgm ? uiText('muteAllItem') : uiText('muteItem');
+    }
+
+    function syncSoundMenuUI() {
+      if (!S.audioRt) return;
+      changed('audio');
+      const st = S.audioRt.getState(S.now);
+      if (ui.mute) {
+        const icons = getUiCfg(V._cfgSnapshot()).icons;
+        const [key, label] = S.audioRt.resolveSoundBtnSpec();
+        ui.mute.classList.toggle('is-off', st.muted);
+        ui.mute.classList.toggle('is-blocked', Boolean(st.audioBlocked && !st.muted));
+        ui.mute.dataset.soundMode = key;
+        swapBtnIcon(ui.mute, key, icons[key], label);
+      }
+      syncVolumeSliderUI(st);
+      syncSoundLabelsUI(st);
+      if (ui.soundVoice) { ui.soundVoice.hidden = !st.hasBgm; toggle(ui.soundVoice, 'on', st.voiceOn); }
+      if (ui.soundBgm) { ui.soundBgm.hidden = !st.hasBgm; toggle(ui.soundBgm, 'on', st.bgmOn); }
+      if (ui.soundSepBgm) ui.soundSepBgm.hidden = !st.hasBgm;
+      if (ui.soundAllMute) toggle(ui.soundAllMute, 'on', st.muted);
+    }
+
+    function stepVolumeBy(delta, showOsd = true) {
+      if (!S.audioRt) return;
+      const cur = S.audioRt.getState(S.now);
+      const base = cur.muted && cur.volume <= 0.001 ? 0 : cur.volume;
+      const next = Math.round(clamp(base + delta, 0, 1) * 100) / 100;
+      S.audioRt.setVolume(next);
+      if (!showOsd) return;
+      const pct = Math.round(next * 100);
+      flashOsd(pct <= 0 ? uiText('osdMutedZero') : uiText('osdVol', { pct }));
+    }
+
+    function bindVolumeWheel(el) {
+      if (!el || el._wheelBound) return;
+      el._wheelBound = true;
+      el.addEventListener('wheel', e => {
+        if (!e.deltaY) return;
+        e.preventDefault();
+        e.stopPropagation();
+        stepVolumeBy(e.deltaY < 0 ? 0.05 : -0.05, true);
+      }, { passive: false });
+    }
+
+    function positionSoundMenu(bar) {
+      if (!ui.soundMenu || !ui.mute || !bar) return;
+      const barRect = bar.getBoundingClientRect(), btnRect = ui.mute.getBoundingClientRect();
+      if (!barRect.width || !btnRect.width) return;
+      const menuW = ui.soundMenu.offsetWidth || 176;
+      const center = btnRect.left - barRect.left + btnRect.width / 2;
+      ui.soundMenu.style.left = Math.round(clamp(center - menuW / 2, 8, Math.max(8, barRect.width - menuW - 8))) + 'px';
+    }
+
+    function buildSoundMenu(bar) {
+      ui.mute?.setAttribute('aria-label', uiText('soundLabel'));
+      const menu = bar.querySelector('.sound-menu');
+      ui.soundMenu = menu;
+      if (!menu) return;
+      menu.innerHTML = '';
+      ui.volRange = h('input', { class: 'sound-vol-range', type: 'range', min: '0', max: '100', step: '1', value: '100', 'aria-label': uiText('volAria') });
+      ui.volVal = h('span', { class: 'sound-vol-val' }, '100%');
+      const volRow = h('div', { class: 'sound-vol-row' }, ui.volRange, ui.volVal);
+      volRow.onclick = e => e.stopPropagation();
+      ui.volRange.oninput = () => V.player.audio.setVolume(Number(ui.volRange.value) / 100);
+      ui.soundVoiceTxt = h('span', null, uiText('voiceItem'));
+      ui.soundBgmTxt = h('span', null, uiText('bgmItem'));
+      ui.soundVoice = h('div', { class: 'sound-item', 'data-sound': 'voice' }, ui.soundVoiceTxt, h('i', null, '✓'));
+      ui.soundBgm = h('div', { class: 'sound-item', 'data-sound': 'bgm' }, ui.soundBgmTxt, h('i', null, '✓'));
+      ui.soundSepBgm = h('div', { class: 'sound-sep' });
+      ui.soundMuteTxt = h('span', null, uiText('muteAllItem'));
+      ui.soundAllMute = h('div', { class: 'sound-item', 'data-sound': 'mute' }, ui.soundMuteTxt, h('i', null, '✓'));
+      ui.soundVoice.onclick = e => { e.stopPropagation(); V.player.audio.toggleVoice(); };
+      ui.soundBgm.onclick = e => { e.stopPropagation(); V.player.audio.toggleBgm(); };
+      ui.soundAllMute.onclick = e => { e.stopPropagation(); S.audioRt.setMuted(!S.audioRt.isAllMuted()); };
+      menu.append(volRow, h('div', { class: 'sound-sep' }), ui.soundVoice, ui.soundBgm, ui.soundSepBgm, ui.soundAllMute);
+      bindVolumeWheel(menu);
+      syncSoundMenuUI();
+    }
+
+
+    function mountMute(bar) {
+      ui.mute = bar.querySelector('[data-act=mute]');
+      bindVolumeWheel(ui.mute);
+      ui.mute.onclick = e => {
+        e.stopPropagation();
+        if (S.audioRt && S.audioRt.consumeRecentUnlock && S.audioRt.consumeRecentUnlock()) {
+          flashOsd(uiText('osdVol', { pct: Math.round(S.audioRt.getState(S.now).volume * 100) }));
+          return;
+        }
+        setOpenMenu(bar, bar.dataset.menu === 'sound' ? '' : 'sound');
+      };
+    }
+
+    return {
+      syncSoundMenuUI, buildSoundMenu, stepVolumeBy, bindVolumeWheel, positionSoundMenu, mountMute,
+      contains: target => ui.mute?.contains(target) || ui.soundMenu?.contains(target),
+      isVolumeRange: target => target === ui.volRange,
+    };
+  };
+})(globalThis.V);
 
 /* core/13d-player-input.js · 全屏/网页全屏、键盘快捷键、指针平滑坐标与 PotPlayer 速隐 */
 (function (V) {
@@ -7000,8 +7260,8 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
         B: toggleBgmShortcut,
         ArrowUp: e => { e.preventDefault(); fn.stepVolumeBy(0.05, true); },
         ArrowDown: e => { e.preventDefault(); fn.stepVolumeBy(-0.05, true); },
-        ArrowRight: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
-        ArrowLeft: e => { if (e.target !== ui.volRange) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
+        ArrowRight: e => { if (!fn.isVolumeRange(e.target)) seekDeltaShortcut(e.shiftKey ? 1 : 5); },
+        ArrowLeft: e => { if (!fn.isVolumeRange(e.target)) seekDeltaShortcut(e.shiftKey ? -1 : -5); },
       };
       document.addEventListener('keydown', e => {
         if (e.defaultPrevented) return;
@@ -7197,7 +7457,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       bar?.addEventListener('focusin', wakeOnKeyboard);
       bar?.addEventListener('keydown', e => {
         if (e.defaultPrevented || e.key === 'Enter' || e.code === 'Space' ||
-            e.target === ui.volRange || isEditableTarget(e.target)) wakeOnKeyboard(e);
+            fn.isVolumeRange(e.target) || isEditableTarget(e.target)) wakeOnKeyboard(e);
       });
       wakeOnFocus();
       if (!V.pptMode && stageInput('stageClick')) {
@@ -7372,7 +7632,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
 
     function playerState() {
       return Object.freeze({
-        now: S.now, playing: S.playing && !S.scrubbing && !S.localeLoading,
+        now: S.now, playing: fn.playRequested(),
         ended: S.ended, sceneIndex: V.scenes.indexOf(S.current), mode: V.environment.mode,
         sandbox: sandboxState.active, rate: S.playbackRate, buffering: S.buffering,
         error: S.bufferingError ? uiText(S.bufferingError) : null,
@@ -7406,7 +7666,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     function readPlayback() {
       return {
         available: !RECORD && !V.pptMode, ready: S.playerReady, playRequested: S.playing,
-        advancing: S.playing && !S.scrubbing && !S.localeLoading && !S.buffering,
+        advancing: fn.playRequested() && !S.buffering,
         ended: S.ended, buffering: S.buffering,
         loadingProgress: S.loadingProgress, loadingLabel: S.loadingLabel || null,
         errorCode: S.bufferingError || null, error: S.bufferingError ? uiText(S.bufferingError) : null,
@@ -7439,31 +7699,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       return fn.setLang(entry?.code || code).then(lang => lang || V.getBaseLang() || 'zh-CN');
     }
 
-    function appendSceneSubtitleCues(scene, sceneIndex, out) {
-      // 与 10-subtitles.js 保持单一真相源：存在精细断句 subCues 时优先导出，否则回退到整句 cues。
-      const list = Array.isArray(scene.subCues) && scene.subCues.length ? scene.subCues : (scene.cues || []);
-      const baseStart = Number(scene.start) || 0;
-      for (let i = 0; i < list.length; i++) {
-        const cue = list[i];
-        if (!cue || !cue.text) continue;
-        out.push({
-          sceneIndex,
-          cueIndex: i,
-          start: baseStart + (Number(cue.start) || 0),
-          end: baseStart + (Number(cue.end) || 0),
-          text: String(cue.text),
-          speaker: cue.speaker || null,
-        });
-      }
-    }
-
-    function readSubtitleCues() {
-      const out = [];
-      for (let i = 0; i < V.scenes.length; i++) {
-        appendSceneSubtitleCues(V.scenes[i], i, out);
-      }
-      return out;
-    }
+    const readSubtitleCues = () => rt.readSubtitleCues(V.scenes);
 
     function capabilityDefinitions() {
       return {
@@ -7618,11 +7854,181 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   };
 })(globalThis.V = globalThis.V || {});
 
+/* 舞台挂载、转场与指针呈现。媒体时间只从播放器读取。 */
+(function (V) {
+  V._rt.factories.createStage = function ({ S, fn, ui, ptr, sandboxState, params, RECORD, uiText }, renderPage) {
+    const rt = V._rt;
+    const { h, clamp } = V.u;
+    const { getUiCfg } = rt.ui;
+    let wipeState = { name: '', handler: null, dom: null };
+
+    function buildScene(sc, si) {
+      sc.root = h('div', { class: 'scene ' + (sc.cls || '') });
+      sc.ctx = V.makeCtx(sc, si);
+      // 构建需要实测 DOM 尺寸。保留旧根直到新幕可用，避免提前移除 iframe 导致无法恢复。
+      const previous = S.current?.root;
+      S.stage.insertBefore(sc.root, previous?.parentNode === S.stage ? previous : null);
+      rt.inSceneBuild = true;
+      rt.inSceneUpdate = true;
+      try {
+        sc.build(sc.root, sc.ctx);
+        if (V.localizeDom) V.localizeDom(sc.root, si);
+      } finally {
+        rt.inSceneBuild = false;
+        rt.inSceneUpdate = false;
+      }
+    }
+
+    function ensurePptRuntime() {
+      if (S.pptRt || !rt.factories.createPptRuntime) return S.pptRt;
+      S.pptRt = rt.factories.createPptRuntime({
+        params,
+        renderAt: renderPage,
+        uiText,
+        makeCtrlIcon: rt.ui.makeCtrlIcon,
+        switchMode: () => V.player.presentation.setMode('interactive'),
+        stageInput: fn.stageInput,
+        selectChapter: fn.selectChapter,
+        renderCustomControls: fn.renderCustomControls,
+        setOpenMenu: fn.setOpenMenu,
+        toggleOsFull: fn.toggleOsFull,
+        fallbackWebFull: fn.fallbackWebFull,
+        exitWebFullIfActive: () => {
+          if (!fn.isOsFull() && S.webFull) { fn.setWebFull(false); return true; }
+          return false;
+        },
+        bindMenuAutoClose: fn.bindMenuAutoClose,
+      });
+      rt.pptRuntime = S.pptRt;
+      return S.pptRt;
+    }
+
+    function mountControls(viewport, cfg, uiCfg) {
+      if (V.pptMode) ensurePptRuntime();
+      document.body.prepend(viewport);
+      if (S.externalControls) return;
+      ui.bar = V.pptMode ? S.pptRt.buildControlsBar(cfg, uiCfg) : fn.buildControlsBar(cfg, uiCfg);
+      viewport.after(ui.bar);
+    }
+
+    V.mountStage = function () {
+      const cfg = V.getCfg();
+      if (!cfg.ppt) V.pptMode = false;
+      const uiCfg = getUiCfg(cfg);
+      const W = cfg.width || 1920, H = cfg.height || 1080;
+      V.stageWidth = W;
+      V.stageHeight = H;
+      if (!ptr.inside) { ptr.x = W / 2; ptr.y = H / 2; }
+      if (cfg.theme && !document.documentElement.dataset.theme) document.documentElement.dataset.theme = cfg.theme;
+      document.documentElement.style.setProperty('--stage-w', W + 'px');
+      document.documentElement.style.setProperty('--stage-h', H + 'px');
+      S.externalControls = params.get('controls') === 'external' || uiCfg.controlsMode === 'external';
+      document.body.classList.toggle('ctrl-external', S.externalControls);
+      document.body.classList.toggle('ctrl-overlay', !S.externalControls && uiCfg.controlsMode === 'overlay');
+      document.body.classList.toggle('ppt-mode', Boolean(V.pptMode));
+      if (document.getElementById('stage')) return;
+
+      const sbTxt = h('span', { class: 'v-sandbox-txt egg-ban-txt' }, uiText('sandboxActive'));
+      const sbBack = h('button', { class: 'v-sandbox-back egg-back-btn', 'data-interactive': '1', type: 'button' }, uiText('sandboxBack'));
+      const sbBar = h('div', { class: 'v-sandbox-bar egg-banner', 'data-interactive': '1' }, sbTxt, sbBack);
+      const osdEl = h('div', { id: 'osd', 'aria-live': 'polite' });
+      ui.bufferingText = h('span');
+      ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
+      ui.retry.onclick = fn.retryPlaybackAssets;
+      ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' },
+        ui.bufferingText, ui.retry,
+        h('span', { class: 'buf-progress', 'aria-hidden': 'true' }, h('i', { class: 'buf-progress-bar' })));
+      if (rt.loading) ui.buffering.classList.add('video-loading-panel');
+      sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
+
+      // #start-hint 统一为首屏及中途暂停共用的画面中央圆形播放/重播按钮
+      ui.startHint = h('div', { id: 'start-hint', role: 'button', tabindex: '0' });
+      fn.syncStartHint(cfg);
+      const vp = h('div', { id: 'viewport' },
+        h('div', { id: 'stage' },
+          h('canvas', { id: 'gl', width: String(W), height: String(H), class: V.gl ? '' : 'is-off' }),
+          h('div', { id: 'hud', 'data-interactive': '1', class: uiCfg.hud ? '' : 'is-off' }, h('div', { class: 'hud-track' }, h('i', { class: 'hud-bar' }))),
+          h('div', { id: 'subs', 'data-sub-pos': 'center' },
+            h('div', { class: 'sub-lead' }), h('span', { class: 'sub-speaker' }),
+            h('p', { class: 'sub-text' }, h('span', { class: 'ghost' }), h('span')), h('div', { class: 'sub-tail' })),
+          sbBar, h('div', { id: 'checkpoint-overlay' }), h('div', { id: 'wipe' }),
+          h('div', { id: 'safe-guide' }, h('div', { class: 'safe-action' }), h('div', { class: 'safe-sub' }, 'SUBTITLE SAFE ZONE'))),
+        osdEl, ui.buffering, ui.startHint);
+
+      mountControls(vp, cfg, uiCfg);
+    };
+
+    function findNearestCut() {
+      let near = 999, cutSc = null;
+      for (const sc of V.scenes) {
+        if (sc.start > 0 && Math.abs(S.now - sc.start) < Math.abs(near)) { near = S.now - sc.start; cutSc = sc; }
+      }
+      return { near, cutSc };
+    }
+
+    function resolveCutDur(cutSc, cfg, handler) {
+      if (cutSc && cutSc.transitionDur !== undefined) return cutSc.transitionDur;
+      return cfg.transitionDur === undefined ? (handler.dur || 0.28) : cfg.transitionDur;
+    }
+
+    function runTransition() {
+      if (S.current && S.current.root) { S.current.root.style.transform = ''; S.current.root.style.opacity = ''; }
+      if (V.pptMode) return;
+      const box = document.getElementById('wipe');
+      if (!box || V.scenes.length < 2) return;
+      const cfg = V._cfgSnapshot(), { near, cutSc } = findNearestCut();
+      const name = (cutSc && cutSc.transition) || cfg.transition || 'fade';
+      const handler = V.transitions[name] || V.transitions.fade;
+      if (!handler) return;
+      if (wipeState.name !== name) {
+        box.innerHTML = '';
+        wipeState = { name, handler, dom: handler.mount ? handler.mount(box, cfg) : {} };
+      }
+      handler.update(wipeState.dom, near, resolveCutDur(cutSc, cfg, handler), S.current, cfg);
+    }
+
+    function updateHud() {
+      const el = document.getElementById('hud');
+      if (!el || el.classList.contains('is-off') || !(V.duration > 0)) return;
+      const steps = Math.max(400, (V.stageWidth || 1920) * 2);
+      el.querySelector('.hud-bar').style.width = ((Math.round(clamp(S.now / V.duration) * steps) / steps) * 100).toFixed(4) + '%';
+    }
+
+    function dampAxis(cur, target, k) {
+      const next = cur + (target - cur) * k;
+      return Math.abs(target - next) < 0.0005 ? target : next;
+    }
+
+    function syncStagePointerVars() {
+      if (RECORD || !S.stage) return;
+      const sig = `${ptr.sx.toFixed(4)}|${ptr.sy.toFixed(4)}|${ptr.presence.toFixed(4)}|${Math.round(ptr.x)}|${Math.round(ptr.y)}|${ptr.inside ? 1 : 0}`;
+      if (S.stage._ptrSig === sig) return;
+      S.stage._ptrSig = sig;
+      S.stage.style.setProperty('--ptr-x', ptr.sx.toFixed(4));
+      S.stage.style.setProperty('--ptr-y', ptr.sy.toFixed(4));
+      S.stage.style.setProperty('--ptr-px', Math.round(ptr.x) + 'px');
+      S.stage.style.setProperty('--ptr-py', Math.round(ptr.y) + 'px');
+      S.stage.style.setProperty('--ptr-inside', ptr.inside ? '1' : '0');
+      S.stage.style.setProperty('--ptr-presence', ptr.presence.toFixed(4));
+    }
+
+    function stepPointerSmoothing(dt) {
+      if (RECORD || !S.stage) return;
+      const k = dt > 0 ? 1 - Math.exp(-dt * 12) : 0.25;
+      ptr.sx = dampAxis(ptr.sx, ptr.inside ? ptr.nx : 0, k);
+      ptr.sy = dampAxis(ptr.sy, ptr.inside ? ptr.ny : 0, k);
+      ptr.presence = dampAxis(ptr.presence, ptr.inside ? 1 : 0, k);
+      syncStagePointerVars();
+    }
+    return { buildScene, stepPointerSmoothing, runTransition, updateHud };
+  };
+})(globalThis.V);
+
 /* core/13f-player.js · 播放器核心状态机、舞台挂载、转场沙盒、主循环与 V.start / V.boot 入口 */
 (function (V) {
   if (typeof location === 'undefined') return;
   const rt = V._rt;
-  const { clamp, h, syncVideoClip } = V.u;
+  const { clamp, syncVideoClip } = V.u;
   const { getUiCfg, fmtTime } = rt.ui;
 
   const params = new URLSearchParams(location.search);
@@ -7643,19 +8049,22 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   const ui = {};
   const sandboxState = { active: false, entering: false, autoExitOnLast: true, returnTime: null, el: null, txtEl: null, backEl: null };
   const S = {
-    stage: null, current: null, now: 0, prevRenderNow: 0, playing: false,
-    lastTs: 0, lastFrameTs: 0, ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
-    buffering: false, bufferingError: '', waitingAssets: false, audioStallSince: 0,
-    loadingProgress: null, loadingLabel: '', unsubFrameProgress: null,
+    stage: null, current: null, now: 0, playing: false,
+    ambientOffset: 0, idleSec: 0, ended: false, scrubbing: false,
+    buffering: false, bufferingError: '', waitingAssets: false,
+    loadingProgress: null, loadingLabel: '',
     showSubs: !params.has('nosubs'), playbackRate: 1, loopScene: false,
-    lastSeekTarget: -1, lastSeekAt: 0, activeCueIdx: -1,
     webFull: false, savedFrameStyle: null, idleTimer: 0, osdTimer: 0,
     pointerInPlayer: false, lastPtrX: -9999, lastPtrY: -9999,
-    wipeState: { name: '', handler: null, dom: null }, cssImageDecodes: new Map(),
-    audioRt: null, pptRt: null, localeSwitch: Promise.resolve(), localeLoading: false, pendingLang: null,
+    cssImageDecodes: new Map(),
+    audioRt: null, pptRt: null, localeLoading: false, pendingLang: null,
     externalControls: false, playerReady: false, capabilities: null, downloads: null,
-    reservedBottom: 0, overlayBottom: 0, catalog: {}, lastScrubSeek: 0, scrubId: 0,
+    reservedBottom: 0, overlayBottom: 0, catalog: {},
   };
+  // 时间采样与手势去重只由播放器写入，语言和音轨通过命令提交结果。
+  let lastTs = 0, lastFrameTs = 0, prevRenderNow = 0, audioStallSince = 0;
+  let lastSeekTarget = -1, lastSeekAt = 0, lastScrubSeek = 0, scrubId = 0;
+  let unsubFrameProgress = null, unsubChrome = null;
   const fn = {};
   const uiText = (key, vars) => (V.uiStr ? V.uiStr(key, vars) : key);
   const changed = (...names) => { S.capabilities?.changed(...names); };
@@ -7667,147 +8076,49 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   rt.factories.createPlayerInput(ctx);
   rt.factories.createPlayerApi(ctx);
 
-  function ensurePptRuntime() {
-    if (S.pptRt || !rt.factories.createPptRuntime) return S.pptRt;
-    S.pptRt = rt.factories.createPptRuntime({
-      params,
-      renderAt: t => { S.ambientOffset = 0; render(t, 0); },
-      uiText,
-      makeCtrlIcon: rt.ui.makeCtrlIcon,
-      switchMode: () => V.player.presentation.setMode('interactive'),
-      stageInput: fn.stageInput,
-      selectChapter: fn.selectChapter,
-      renderCustomControls: fn.renderCustomControls,
-      setOpenMenu: fn.setOpenMenu,
-      toggleOsFull: fn.toggleOsFull,
-      fallbackWebFull: fn.fallbackWebFull,
-      exitWebFullIfActive: () => {
-        if (!fn.isOsFull() && S.webFull) { fn.setWebFull(false); return true; }
-        return false;
-      },
-      bindMenuAutoClose: fn.bindMenuAutoClose,
-    });
-    rt.pptRuntime = S.pptRt;
-    return S.pptRt;
-  }
-
-  function mountControls(viewport, cfg, uiCfg) {
-    if (V.pptMode) ensurePptRuntime();
-    document.body.prepend(viewport);
-    if (S.externalControls) return;
-    ui.bar = V.pptMode ? S.pptRt.buildControlsBar(cfg, uiCfg) : fn.buildControlsBar(cfg, uiCfg);
-    viewport.after(ui.bar);
-  }
-
-  V.mountStage = function () {
-    const cfg = V.getCfg();
-    if (!cfg.ppt) V.pptMode = false;
-    const uiCfg = getUiCfg(cfg);
-    const W = cfg.width || 1920, H = cfg.height || 1080;
-    V.stageWidth = W;
-    V.stageHeight = H;
-    if (!ptr.inside) { ptr.x = W / 2; ptr.y = H / 2; }
-    if (cfg.theme && !document.documentElement.dataset.theme) document.documentElement.dataset.theme = cfg.theme;
-    document.documentElement.style.setProperty('--stage-w', W + 'px');
-    document.documentElement.style.setProperty('--stage-h', H + 'px');
-    S.externalControls = params.get('controls') === 'external' || uiCfg.controlsMode === 'external';
-    document.body.classList.toggle('ctrl-external', S.externalControls);
-    document.body.classList.toggle('ctrl-overlay', !S.externalControls && uiCfg.controlsMode === 'overlay');
-    document.body.classList.toggle('ppt-mode', Boolean(V.pptMode));
-    if (document.getElementById('stage')) return;
-
-    const sbTxt = h('span', { class: 'v-sandbox-txt egg-ban-txt' }, uiText('sandboxActive'));
-    const sbBack = h('button', { class: 'v-sandbox-back egg-back-btn', 'data-interactive': '1', type: 'button' }, uiText('sandboxBack'));
-    const sbBar = h('div', { class: 'v-sandbox-bar egg-banner', 'data-interactive': '1' }, sbTxt, sbBack);
-    const osdEl = h('div', { id: 'osd', 'aria-live': 'polite' });
-    ui.bufferingText = h('span');
-    ui.retry = h('button', { type: 'button', hidden: true, 'data-interactive': '1' }, uiText('retryPlayback'));
-    ui.retry.onclick = retryPlaybackAssets;
-    ui.buffering = h('div', { id: 'buffering-status', role: 'status', 'aria-live': 'polite', 'data-interactive': '1' },
-      ui.bufferingText, ui.retry,
-      h('span', { class: 'buf-progress', 'aria-hidden': 'true' }, h('i', { class: 'buf-progress-bar' })));
-    if (rt.loading) ui.buffering.classList.add('video-loading-panel');
-    sandboxState.el = sbBar; sandboxState.txtEl = sbTxt; sandboxState.backEl = sbBack; ui.osd = osdEl;
-
-    // #start-hint 统一为首屏及中途暂停共用的画面中央圆形播放/重播按钮
-    ui.startHint = h('div', { id: 'start-hint', role: 'button', tabindex: '0' });
-    fn.syncStartHint(cfg);
-    const vp = h('div', { id: 'viewport' },
-      h('div', { id: 'stage' },
-        h('canvas', { id: 'gl', width: String(W), height: String(H), class: V.gl ? '' : 'is-off' }),
-        h('div', { id: 'hud', 'data-interactive': '1', class: uiCfg.hud ? '' : 'is-off' }, h('div', { class: 'hud-track' }, h('i', { class: 'hud-bar' }))),
-        h('div', { id: 'subs', 'data-sub-pos': 'center' },
-          h('div', { class: 'sub-lead' }), h('span', { class: 'sub-speaker' }),
-          h('p', { class: 'sub-text' }, h('span', { class: 'ghost' }), h('span')), h('div', { class: 'sub-tail' })),
-        sbBar, h('div', { id: 'checkpoint-overlay' }), h('div', { id: 'wipe' }),
-        h('div', { id: 'safe-guide' }, h('div', { class: 'safe-action' }), h('div', { class: 'safe-sub' }, 'SUBTITLE SAFE ZONE'))),
-      osdEl, ui.buffering, ui.startHint);
-
-    mountControls(vp, cfg, uiCfg);
-  };
+  const { buildScene, stepPointerSmoothing, runTransition, updateHud } = rt.factories.createStage(ctx, t => {
+    S.ambientOffset = 0;
+    render(t, 0);
+  });
 
   function sceneAt(t) {
     for (const sc of V.scenes) if (t < sc.start + sc.duration) return sc;
     return V.scenes[V.scenes.length - 1];
   }
 
-  function enter(sc) {
-    if (S.current && S.current.root) S.current.root.remove();
-    rt.videoClips.clear();
-    rt.subtitlesRuntime?.resetSceneSubLayout?.();
+  function enter(sc, previousFrame) {
+    const previous = S.current, clips = rt.videoClips;
+    const restoreSubtitles = rt.subtitlesRuntime.resetSceneSubLayout();
     const si = V.scenes.indexOf(sc);
+    rt.videoClips = new Set();
     rt.currentSceneIdx = si;
-    sc.root = h('div', { class: 'scene ' + (sc.cls || '') });
-    sc.ctx = V.makeCtx(sc, si);
-    S.stage.appendChild(sc.root);
-    rt.inSceneBuild = true;
-    rt.inSceneUpdate = true;
     try {
-      sc.build(sc.root, sc.ctx);
-      if (V.localizeDom) V.localizeDom(sc.root, si);
-    } finally {
-      rt.inSceneBuild = false;
-      rt.inSceneUpdate = false;
+      buildScene(sc, si);
+      S.current = sc;
+      S.audioRt?.syncSceneVolume();
+      V.emit('onSceneEnter', { scene: sc, sceneIndex: si });
+    } catch (error) {
+      sc.root?.remove();
+      rt.videoClips = clips;
+      restoreSubtitles();
+      S.current = previous;
+      rt.currentSceneIdx = V.scenes.indexOf(previous);
+      if (previous && previousFrame) restoreSceneFrame(previous, previousFrame);
+      throw error;
     }
-    S.current = sc;
-    if (S.audioRt && S.audioRt.syncSceneVolume) S.audioRt.syncSceneVolume();
-    V.emit('onSceneEnter', { scene: sc, sceneIndex: si });
+    previous?.root?.remove();
   }
 
-  function findNearestCut() {
-    let near = 999, cutSc = null;
-    for (const sc of V.scenes) {
-      if (sc.start > 0 && Math.abs(S.now - sc.start) < Math.abs(near)) { near = S.now - sc.start; cutSc = sc; }
-    }
-    return { near, cutSc };
-  }
-
-  function resolveCutDur(cutSc, cfg, handler) {
-    if (cutSc && cutSc.transitionDur !== undefined) return cutSc.transitionDur;
-    return cfg.transitionDur === undefined ? (handler.dur || 0.28) : cfg.transitionDur;
-  }
-
-  function runTransition() {
-    if (S.current && S.current.root) { S.current.root.style.transform = ''; S.current.root.style.opacity = ''; }
-    if (V.pptMode) return;
-    const box = document.getElementById('wipe');
-    if (!box || V.scenes.length < 2) return;
-    const cfg = V._cfgSnapshot(), { near, cutSc } = findNearestCut();
-    const name = (cutSc && cutSc.transition) || cfg.transition || 'fade';
-    const handler = V.transitions[name] || V.transitions.fade;
-    if (!handler) return;
-    if (S.wipeState.name !== name) {
-      box.innerHTML = '';
-      S.wipeState = { name, handler, dom: handler.mount ? handler.mount(box, cfg) : {} };
-    }
-    handler.update(S.wipeState.dom, near, resolveCutDur(cutSc, cfg, handler), S.current, cfg);
-  }
-
-  function updateHud() {
-    const el = document.getElementById('hud');
-    if (!el || el.classList.contains('is-off') || !(V.duration > 0)) return;
-    const steps = Math.max(400, (V.stageWidth || 1920) * 2);
-    el.querySelector('.hud-bar').style.width = ((Math.round(clamp(S.now / V.duration) * steps) / steps) * 100).toFixed(4) + '%';
+  function restoreSceneFrame(sc, frame) {
+    lastSeekTarget = -1;
+    S.now = rt.now = prevRenderNow = frame.now;
+    S.idleSec = frame.idle;
+    rt.clock = frame.clock;
+    if (RECORD || V.pptMode) rt.checkpointsRuntime.syncRecordCheckpoints(S.now);
+    // 已取消的帧不能重新发布。恢复同一位置并分配新帧号，防止旧请求写回。
+    publishFrame(sc, frame.clock, frame.idle, true);
+    syncSceneCtxAndEndState(sc, frame.idle);
+    S.audioRt?.syncSceneVolume();
   }
 
   function syncSceneVideoClips(lt) {
@@ -7815,7 +8126,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     for (const clip of rt.videoClips) {
       if (!clip.isConnected) continue;
       if (clip._vclip && clip._vclip._syncedTick === tick) continue;
-      syncVideoClip(clip, lt, S.playing && !S.scrubbing && !S.localeLoading);
+      syncVideoClip(clip, lt, playRequested());
     }
   }
 
@@ -7886,12 +8197,11 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     S.ended = !S.playing && S.now >= V.duration - 0.01;
     document.body.classList.toggle('is-ended', S.ended);
     if (sandboxState.active && !sandboxState.entering && sandboxState.autoExitOnLast && sc === V.scenes[V.scenes.length - 1]) setSandboxActiveDom(false);
-    if (sc !== S.current) enter(sc);
     sc.ctx.clock = rt.clock;
     sc.ctx.alive = rt.clock;
     sc.ctx.sceneClock = rt.clock - sc.start;
     sc.ctx.idle = idle;
-    sc.ctx.playing = S.playing && !S.scrubbing && !S.localeLoading;
+    sc.ctx.playing = playRequested();
     sc.ctx.ended = S.ended;
     sc.ctx.pointer = ptr;
     sc.ctx.frame = V.getFrameState();
@@ -7899,7 +8209,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
 
   function runSceneUpdate(sc, lt, idle) {
     rt.renderTick = (rt.renderTick || 0) + 1;
-    rt.isPlaying = S.playing && !S.scrubbing && !S.localeLoading;
+    rt.isPlaying = playRequested();
     rt.inSceneUpdate = true;
     try { sc.update(shouldContinueSceneAtEnd(sc, idle) ? lt + idle : lt, sc.ctx); }
     finally { rt.inSceneUpdate = false; }
@@ -7908,13 +8218,13 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   function publishFrame(sc, clock, idle, precise) {
     S.ended = !S.playing && S.now >= V.duration - 0.01;
     rt.frameRuntime.begin(sc, V.scenes.indexOf(sc), S.now, clock, idle, {
-      playing: S.playing && !S.scrubbing && !S.localeLoading, ended: S.ended, buffering: S.buffering,
+      playing: playRequested(), ended: S.ended, buffering: S.buffering,
       subsEnabled: S.showSubs, isRecord: RECORD, precise,
     });
   }
 
   function syncPlaybackFrame() {
-    const previous = V.getFrameState(), active = S.playing && !S.scrubbing && !S.localeLoading;
+    const previous = V.getFrameState(), active = playRequested();
     if (!S.current || !previous || (previous.playing === active && previous.ended === S.ended)) return;
     publishFrame(S.current, previous.clock, S.idleSec, true);
     syncSceneCtxAndEndState(S.current, S.idleSec);
@@ -7928,19 +8238,27 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     rt.frameRuntime.preview(V.getFrameState());
   }
 
-  function render(t, nextIdle, precise = true) {
-    if (!V.scenes.length || !Number.isFinite(t)) return;
-    const idle = RECORD ? 0 : (nextIdle === undefined ? S.idleSec : nextIdle);
+  function beginSceneFrame(t, idle, precise) {
     S.idleSec = idle;
-    const prevT = S.prevRenderNow;
     S.now = clamp(t, 0, V.duration - 0.001);
     const clock = RECORD ? S.now : S.now + S.ambientOffset;
-    S.prevRenderNow = S.now;
+    prevRenderNow = S.now;
     rt.now = S.now; rt.clock = clock;
     if (RECORD || V.pptMode) rt.checkpointsRuntime.syncRecordCheckpoints(S.now);
     const sc = sceneAt(S.now);
+    const previousFrame = V.getFrameState();
     publishFrame(sc, clock, idle, precise);
+    if (sc !== S.current) enter(sc, previousFrame);
     syncSceneCtxAndEndState(sc, idle);
+    return sc;
+  }
+
+  function render(t, nextIdle, precise = true) {
+    if (!V.scenes.length || !Number.isFinite(t)) return;
+    const idle = RECORD ? 0 : (nextIdle === undefined ? S.idleSec : nextIdle);
+    const prevT = prevRenderNow;
+    const sc = beginSceneFrame(t, idle, precise);
+    const clock = rt.clock;
     const lt = S.now - sc.start, idx = V.scenes.indexOf(sc);
 
     runTransition();
@@ -7952,45 +8270,18 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     const videoCue = V.pptMode ? null : rt.subtitlesRuntime.prepareVideoCue(sc, lt);
     runSceneUpdate(sc, lt, idle);
     syncSceneVideoClips(lt);
-    S.activeCueIdx = rt.subtitlesRuntime.updateSubs(sc, idx, lt, S.now, clock, S.showSubs, videoCue);
-    rt.layersRuntime.updateLayers(sc, idx, lt, S.now, S.activeCueIdx >= 0);
+    const activeCueIdx = rt.subtitlesRuntime.updateSubs(sc, idx, lt, S.now, clock, S.showSubs, videoCue);
+    rt.layersRuntime.updateLayers(sc, idx, lt, S.now, activeCueIdx >= 0);
     if (!RECORD && !V.pptMode) rt.checkpointsRuntime.checkSceneCheckpoints(sc, idx, prevT, S.now, { isRecord: false, playing: S.playing, scrubbing: S.scrubbing, pause, play });
     const aState = S.audioRt ? S.audioRt.getState(S.now) : { hasAudio: false, muted: false, voiceOn: true, volume: 1 };
     V.emit('onRender', {
       frame: V.getFrameState(), now: S.now, clock, alive: clock, idle, ended: S.ended, prevT, lt,
-      scene: sc, sceneIndex: idx, activeCueIdx: S.activeCueIdx, playing: S.playing, scrubbing: S.scrubbing,
+      scene: sc, sceneIndex: idx, activeCueIdx, playing: S.playing, scrubbing: S.scrubbing,
       buffering: S.buffering, sandbox: sandboxState.active, pointer: ptr, hasAudio: aState.hasAudio,
       isRecord: RECORD, muted: aState.muted, voiceOn: aState.voiceOn !== false, volume: aState.volume,
     });
     completeFrameUI();
     changed('playback', 'timeline', 'chapters', 'presentation');
-  }
-
-  function dampAxis(cur, target, k) {
-    const next = cur + (target - cur) * k;
-    return Math.abs(target - next) < 0.0005 ? target : next;
-  }
-
-  function syncStagePointerVars() {
-    if (RECORD || !S.stage) return;
-    const sig = `${ptr.sx.toFixed(4)}|${ptr.sy.toFixed(4)}|${ptr.presence.toFixed(4)}|${Math.round(ptr.x)}|${Math.round(ptr.y)}|${ptr.inside ? 1 : 0}`;
-    if (S.stage._ptrSig === sig) return;
-    S.stage._ptrSig = sig;
-    S.stage.style.setProperty('--ptr-x', ptr.sx.toFixed(4));
-    S.stage.style.setProperty('--ptr-y', ptr.sy.toFixed(4));
-    S.stage.style.setProperty('--ptr-px', Math.round(ptr.x) + 'px');
-    S.stage.style.setProperty('--ptr-py', Math.round(ptr.y) + 'px');
-    S.stage.style.setProperty('--ptr-inside', ptr.inside ? '1' : '0');
-    S.stage.style.setProperty('--ptr-presence', ptr.presence.toFixed(4));
-  }
-
-  function stepPointerSmoothing(dt) {
-    if (RECORD || !S.stage) return;
-    const k = dt > 0 ? 1 - Math.exp(-dt * 12) : 0.25;
-    ptr.sx = dampAxis(ptr.sx, ptr.inside ? ptr.nx : 0, k);
-    ptr.sy = dampAxis(ptr.sy, ptr.inside ? ptr.ny : 0, k);
-    ptr.presence = dampAxis(ptr.presence, ptr.inside ? 1 : 0, k);
-    syncStagePointerVars();
   }
 
   function shouldTickAmbientPause(sc) {
@@ -8012,7 +8303,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
 
   function retryPlaybackAssets() {
     if (!S.bufferingError) return;
-    S.audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
+    audioStallSince = performance.now() - AUDIO_BUFFERING_DELAY_MS;
     S.audioRt?.retry();
     rt.frameRuntime.retryActive().catch(() => {});
     setBuffering(true);
@@ -8034,7 +8325,20 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     changed('playback');
   }
 
-  function syncAssetAvailability() {
+  function playRequested() {
+    return S.playing && !S.scrubbing && !S.localeLoading;
+  }
+
+  function canAdvance() {
+    return playRequested() && !S.waitingAssets && !RECORD && !V.pptMode;
+  }
+
+  function resumeMedia() {
+    lastTs = performance.now();
+    if (canAdvance()) S.audioRt?.startPlayback();
+  }
+
+  function syncAssetAvailability(resume = true) {
     const source = rt.frameRuntime.readiness();
     const error = S.audioRt.hasError() ? 'narrationFailed' : (source.failed ? 'visualFailed' : '');
     const next = source.waiting || Boolean(error), previous = S.waitingAssets;
@@ -8042,10 +8346,9 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     if (next || previous) setBuffering(next, error);
     syncLoadingProgress();
     if (next && !previous) S.audioRt.pausePlayback();
-    if (!next && previous && S.playing && !S.scrubbing) {
+    if (!next && previous && resume && canAdvance()) {
       S.audioRt.seekTracks(S.now);
-      S.audioRt.startPlayback();
-      S.lastTs = performance.now();
+      resumeMedia();
     }
   }
 
@@ -8055,51 +8358,70 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     render(S.now, 0, false);
   }
 
+  function finishPlayback() {
+    // 音轨 ended 和下一帧时钟可能都跨过终点，暂停先收回播放意图，避免重复通知。
+    if (!canAdvance()) return;
+    render(V.duration - 0.001, 0);
+    pause();
+    V.emit('onEnded', { duration: V.duration, scene: S.current });
+  }
+
   function advanceAudioClock(ts, rawDt) {
     const mTime = S.audioRt.tickMasterClock();
-    S.lastTs = ts;
+    lastTs = ts;
     if (mTime != null) {
-      S.audioStallSince = 0; setBuffering(false);
+      audioStallSince = 0; setBuffering(false);
       if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && mTime >= S.current.start + S.current.duration - 0.03) {
         seek(S.current.start + 0.02); return;
       }
-      if (mTime >= V.duration - 0.01) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
+      if (mTime >= V.duration - 0.01) finishPlayback();
       else render(mTime, 0, false);
       return;
     }
     const audioWaiting = S.audioRt.canUseMasterClock();
-    if (!audioWaiting) S.audioStallSince = 0;
-    else if (!S.audioStallSince) S.audioStallSince = ts;
-    setBuffering(audioWaiting && ts - S.audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
+    if (!audioWaiting) audioStallSince = 0;
+    else if (!audioStallSince) audioStallSince = ts;
+    setBuffering(audioWaiting && ts - audioStallSince >= AUDIO_BUFFERING_DELAY_MS);
     renderBufferingFrame(rawDt);
   }
 
   function advanceWallClock(ts) {
-    S.audioStallSince = 0; setBuffering(false);
-    const dt = Math.min(0.1, (ts - S.lastTs) / 1000) * S.playbackRate;
-    S.lastTs = ts;
+    audioStallSince = 0; setBuffering(false);
+    const dt = Math.min(0.1, (ts - lastTs) / 1000) * S.playbackRate;
+    lastTs = ts;
     if (S.loopScene && S.current && S.now <= S.current.start + S.current.duration - 0.03 && S.now + dt >= S.current.start + S.current.duration - 0.03) {
       seek(S.current.start + 0.02); return;
     }
     if (S.audioRt) S.audioRt.syncWithWallClock(S.now);
-    if (S.now + dt >= V.duration - 0.002) { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); }
+    if (S.now + dt >= V.duration - 0.002) finishPlayback();
     else render(S.now + dt, 0, false);
   }
 
-  function frame(ts) {
-    const rawDt = S.lastFrameTs > 0 ? clamp((ts - S.lastFrameTs) / 1000, 0, 0.1) : 0;
-    S.lastFrameTs = ts;
-    if (rt.frameRuntime.isHeld()) { S.lastTs = ts; requestAnimationFrame(frame); return; }
+  function tick(ts) {
+    const rawDt = lastFrameTs > 0 ? clamp((ts - lastFrameTs) / 1000, 0, 0.1) : 0;
+    lastFrameTs = ts;
+    if (rt.frameRuntime.isHeld()) { lastTs = ts; return; }
     stepPointerSmoothing(rawDt);
     syncAssetAvailability();
-    if (S.localeLoading) S.lastTs = ts;
+    if (S.localeLoading) lastTs = ts;
     else if (V.pptMode && S.pptRt) { if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); } }
-    else if (S.scrubbing) { S.lastTs = ts; renderBufferingFrame(rawDt); }
-    else if (S.playing) {
-      if (S.waitingAssets) { S.lastTs = ts; renderBufferingFrame(rawDt); }
+    else if (S.scrubbing) { lastTs = ts; renderBufferingFrame(rawDt); }
+    else if (S.playing && !RECORD) {
+      if (S.waitingAssets) { lastTs = ts; renderBufferingFrame(rawDt); }
       else if (S.audioRt && S.audioRt.canUseMasterClock()) advanceAudioClock(ts, rawDt);
       else advanceWallClock(ts);
     } else if (shouldTickAmbientPause(S.current)) { S.ambientOffset += rawDt; S.idleSec += rawDt; render(S.now, S.idleSec, false); }
+  }
+
+  function frame(ts) {
+    const playing = S.playing;
+    try { tick(ts); }
+    catch (error) {
+      // 播放跨幕失败时让用户能从上一帧重试，暂停态持续报错则停止循环。
+      if (!playing) throw error;
+      pause();
+      rt.frameRuntime.report(error);
+    }
     requestAnimationFrame(frame);
   }
 
@@ -8111,10 +8433,9 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     document.body.classList.remove('is-ended');
     rt.checkpointsRuntime.closeCheckpointOverlay();
     fn.setOpenMenu(ui.bar, '');
-    S.playing = true; S.audioStallSince = 0; setBuffering(false);
-    S.lastTs = performance.now();
-    syncAssetAvailability();
-    if (S.audioRt && !S.waitingAssets && !S.scrubbing) S.audioRt.startPlayback();
+    S.playing = true; audioStallSince = 0; setBuffering(false);
+    syncAssetAvailability(false);
+    resumeMedia();
     document.body.classList.add('playing');
     syncPlaybackFrame();
     changed('playback');
@@ -8123,7 +8444,7 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   }
 
   function pause() {
-    S.playing = false; S.audioStallSince = 0; setBuffering(false); S.idleSec = 0;
+    S.playing = false; audioStallSince = 0; setBuffering(false); S.idleSec = 0;
     S.ended = S.now >= V.duration - 0.01;
     document.body.classList.remove('playing');
     document.body.classList.toggle('is-ended', S.ended);
@@ -8139,7 +8460,8 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     S.playbackRate = clamp(Number(rate) || 1, 0.25, 4);
     rt.playbackRate = S.playbackRate;
     if (S.audioRt) S.audioRt.setRate(S.playbackRate);
-    fn.syncRateBtnUI(); fn.syncRateMenuSelection();
+    // 倍速命令返回时，按钮文案和选中项须与同步读取的速率一致。宿主订阅仍按微任务合并。
+    fn.syncSpeed();
     changed('speed'); V.emit('onRateChange', S.playbackRate);
   }
 
@@ -8154,10 +8476,10 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     if (!Number.isFinite(t)) return;
     if (V.pptMode && S.pptRt && !S.pptRt.isInternalRender()) { S.pptRt.seekToNearestPage(t); return; }
     const target = clamp(t, 0, V.duration - 0.001), ts = performance.now();
-    if (!force && Math.abs(target - S.lastSeekTarget) < 0.015 && Math.abs(target - S.now) < 0.015 && ts - S.lastSeekAt < 250) return;
-    S.lastTs = ts; S.idleSec = 0; S.audioStallSince = 0;
+    if (!force && Math.abs(target - lastSeekTarget) < 0.015 && Math.abs(target - S.now) < 0.015 && ts - lastSeekAt < 250) return;
+    lastTs = ts; S.idleSec = 0; audioStallSince = 0;
     if (!S.waitingAssets && !S.bufferingError) setBuffering(false);
-    S.lastSeekTarget = target; S.lastSeekAt = ts;
+    lastSeekTarget = target; lastSeekAt = ts;
     rt.checkpointsRuntime?.onSeek?.(target);
     V.emit('onBeforeSeek', target);
     render(target, 0);
@@ -8173,34 +8495,60 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   function beginScrub(t) {
     requireTime(t);
     if (S.scrubbing || V.pptMode || RECORD || S.localeLoading) throw new DOMException('Cannot begin scrub', 'InvalidStateError');
-    S.scrubbing = true; S.lastScrubSeek = performance.now();
+    S.scrubbing = true; lastScrubSeek = performance.now();
     S.audioRt.pausePlayback();
     document.body.classList.add('scrubbing');
     seek(t); changed('playback', 'timeline');
-    return ++S.scrubId;
+    return ++scrubId;
   }
 
-  function previewScrub(t, gesture = S.scrubId) {
+  function previewScrub(t, gesture = scrubId) {
     requireTime(t);
-    if (!S.scrubbing || gesture !== S.scrubId) return;
+    if (!S.scrubbing || gesture !== scrubId) return;
     const ts = performance.now();
-    if (ts - S.lastScrubSeek > 120) { S.lastScrubSeek = ts; seek(t); }
+    if (ts - lastScrubSeek > 120) { lastScrubSeek = ts; seek(t); }
     else render(t);
   }
 
-  function endScrub(t = S.now, gesture = S.scrubId) {
+  function endScrub(t = S.now, gesture = scrubId) {
     requireTime(t);
-    if (!S.scrubbing || gesture !== S.scrubId) return;
+    if (!S.scrubbing || gesture !== scrubId) return;
     S.scrubbing = false;
     document.body.classList.remove('scrubbing');
     seek(t, true);
-    syncAssetAvailability();
-    if (S.playing && !S.waitingAssets) S.audioRt.startPlayback();
+    syncAssetAvailability(false);
+    resumeMedia();
     changed('playback', 'timeline');
   }
 
+  function releaseLocaleScene() {
+    S.current?.root?.remove();
+    S.current = null;
+    lastSeekTarget = -1;
+  }
+
+  function beginLocaleChange(target, shared) {
+    if (!shared) endScrub();
+    S.localeLoading = true;
+    S.pendingLang = target;
+    changed('locale', 'playback', 'timeline');
+    if (shared) return;
+    S.audioRt?.pausePlayback();
+    for (const clip of rt.videoClips) clip.pause?.();
+  }
+
+  function finishLocaleChange(shared) {
+    S.localeLoading = false;
+    S.pendingLang = null;
+    if (shared) lastTs = performance.now();
+    else resumeMedia();
+    syncPlaybackFrame();
+    changed('locale', 'playback', 'timeline');
+  }
+
   Object.assign(fn, {
-    render, syncPlaybackFrame, seek, play, pause, replay, setRate, setSubs,
+    releaseLocaleScene, beginLocaleChange, finishLocaleChange,
+    render, playRequested, seek, play, pause, replay, setRate, setSubs,
     requireTime, beginScrub, previewScrub, endScrub, retryPlaybackAssets,
     isInteractiveHold, enterSandbox, exitSandbox, tryEgg,
   });
@@ -8261,11 +8609,11 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
   function wireRuntimeInterfaces(cfg, uiCfg, savedPrefs) {
     S.audioRt = rt.factories.createAudioRuntime({
       params, isRecord: RECORD,
-      isPlaying: () => S.playing && !S.scrubbing && !S.localeLoading && !S.waitingAssets,
+      isPlaying: canAdvance,
       getNow: () => S.now, getCurrentScene: () => S.current,
-      markSeekApplied: target => { S.lastSeekTarget = target; S.lastSeekAt = performance.now(); },
+      markSeekApplied: target => { lastSeekTarget = target; lastSeekAt = performance.now(); },
       onSoundUI: fn.syncSoundMenuUI, onAudioBlocked: () => fn.flashOsd(uiText('osdBlocked'), 1800),
-      onEnded: () => { render(V.duration - 0.001, 0); pause(); V.emit('onEnded', { duration: V.duration, scene: S.current }); },
+      onEnded: finishPlayback,
       onVisibilitySync: t => render(t, 0), onBgmUnavailable: fn.syncSoundMenuUI,
     });
     if (V.pptMode) { S.showSubs = params.has('subs'); document.body.classList.toggle('nosubs', !S.showSubs); }
@@ -8333,14 +8681,15 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
     wireRuntimeInterfaces(cfg, uiCfg, rt.prefsRuntime ? rt.prefsRuntime.readSaved(uiCfg) : null);
     fn.exposePlayer();
     mountStartChrome(cfg, uiCfg);
-    if (!S.unsubFrameProgress && rt.frameRuntime.onProgress) {
-      S.unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
+    unsubChrome = fn.observeChrome(V.player);
+    if (!unsubFrameProgress && rt.frameRuntime.onProgress) {
+      unsubFrameProgress = rt.frameRuntime.onProgress(syncLoadingProgress);
     }
     if (rt.loading) { rt.loading.lock(document.getElementById('viewport')); rt.loading.lock(ui.bar); }
     V.emit('onStart', rt.playerCtl);
 
     fn.fit(); addEventListener('resize', fn.fit);
-    S.lastFrameTs = performance.now(); S.ambientOffset = 0; S.idleSec = 0;
+    lastFrameTs = performance.now(); S.ambientOffset = 0; S.idleSec = 0;
     startInitialRender(uiCfg);
     if (rt.loading) return revealPreparedPlayer(cfg);
     beginPlaybackLoop(cfg);
@@ -8362,6 +8711,13 @@ Object.defineProperty(V, 'VERSION', { value: "2.13.0", enumerable: true, configu
       }
       await V.start();
     } catch (error) {
+      unsubFrameProgress?.();
+      unsubFrameProgress = null;
+      unsubChrome?.();
+      unsubChrome = null;
+      removeEventListener('resize', fn.fit);
+      S.audioRt?.dispose();
+      rt.frameRuntime.abortStartup();
       rt.loading?.fail();
       rejectReady(error);
       throw error;

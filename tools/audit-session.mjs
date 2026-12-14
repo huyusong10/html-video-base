@@ -1,7 +1,6 @@
 import path from 'node:path';
 import { ROOT } from './lib/paths.mjs';
-import { launchChromium } from './lib/browser.mjs';
-import { startVideoServer } from './server.mjs';
+import { withVideoBrowser, assertPageLayout } from './lib/record-page.mjs';
 import { readVideoMetadata } from './content.mjs';
 import { captureBatch } from './audit-capture.mjs';
 
@@ -188,7 +187,7 @@ async function openVideo(browser, server, pages, projectRoot, id, options) {
   const recordMode = mode === 'record' || mode === 'ppt-capture';
   const syncPerf = () => syncLongTaskIssues(page, perfState, issues, id, longTaskWarnMs, recordMode);
   collectIssues(page, issues, id);
-  const query = new URLSearchParams({ autoplay: '0' });
+  const query = new URLSearchParams();
   if (mode === 'record') query.set('record', '1');
   if (mode === 'ppt') query.set('ppt', '1');
   if (mode === 'ppt-capture') query.set('capture', 'ppt');
@@ -196,35 +195,26 @@ async function openVideo(browser, server, pages, projectRoot, id, options) {
   try {
     await page.goto(`${server.origin}/${encodeURIComponent(id)}/?${query}`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.V?.getFrameState?.() && window.__video && !document.getElementById('video-loading'));
-    await page.evaluate(async () => { __video.pause(); await document.fonts.ready; });
+    await page.evaluate(() => document.fonts.ready);
+    await assertPageLayout(page, metadata.timeline, metadata.fps, id);
     await syncPerf();
     return videoHandle(page, await videoMetadata(page, metadata), issues, id, pages, syncPerf);
-  } catch (error) { await page.close(); pages.delete(page); throw new Error(`Cannot open video "${id}": ${error.message}; ${issues.map(issue => issue.message).join("; ")}`, { cause: error }); }
+  } catch (error) { await page.close().catch(() => {}); pages.delete(page); throw new Error(`Cannot open video "${id}": ${error.message}; ${issues.map(issue => issue.message).join("; ")}`, { cause: error }); }
 }
 
 export async function withAuditSession({ projectRoot = ROOT, headless = true, browser: externalBrowser = null } = {}, callback) {
   projectRoot = path.resolve(projectRoot);
-  const server = await startVideoServer({ projectRoot });
-  const pages = new Set();
-  const browser = externalBrowser || await launchChromium(projectRoot, { headless, webgl: true });
-  try {
-    return await callback({ origin: server.origin,
+  return withVideoBrowser(async ({ browser, server, pages }) => {
+    return callback({ origin: server.origin,
       async openPage(pathname = '/', options = {}) {
         const page = await browser.newPage(options);
+        pages.add(page);
         try {
           await page.goto(new URL(pathname, server.origin).href, { waitUntil: 'networkidle' });
           await page.evaluate(() => document.fonts.ready);
           return page;
-        } catch (error) { await page.close(); throw error; }
+        } catch (error) { await page.close().catch(() => {}); throw error; }
       },
       openVideo: (id, options = {}) => openVideo(browser, server, pages, projectRoot, id, options) });
-  } finally {
-    try {
-      await Promise.allSettled([...pages].map(page => page.close()));
-      pages.clear();
-      if (!externalBrowser) await browser?.close();
-    } finally {
-      await server.close();
-    }
-  }
+  }, { projectRoot, headless, browser: externalBrowser });
 }

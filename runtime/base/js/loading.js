@@ -168,12 +168,30 @@
   function waitForPaint() {
     if (document.hidden) return Promise.resolve();
     return new Promise(resolve => {
-      // Give the loading UI a paint before work that can occupy the main thread.
-      const deadline = setTimeout(resolve, 100);
-      requestAnimationFrame(() => requestAnimationFrame(() => {
+      // 双帧只能让出绘制机会。支持绘制观测时等待实际首次内容绘制，切后台或无绘制时仍须放行。
+      let observer, frame;
+      function finishWait() {
         clearTimeout(deadline);
+        cancelAnimationFrame(frame);
+        observer?.disconnect();
+        document.removeEventListener('visibilitychange', onVisibility);
         resolve();
-      }));
+      }
+      function onVisibility() { if (document.hidden) finishWait(); }
+      const paint = 'first-contentful-paint';
+      const observe = window.PerformanceObserver?.supportedEntryTypes?.includes('paint')
+        && !performance.getEntriesByName(paint).length;
+      // 可观测的首绘最多等一秒，防止不可见的嵌入页永久挂起。其余路径保留原双帧和 100ms 兜底。
+      const deadline = setTimeout(finishWait, observe ? 1000 : 100);
+      document.addEventListener('visibilitychange', onVisibility);
+      if (observe) {
+        observer = new PerformanceObserver(list => {
+          if (list.getEntriesByName(paint).length) finishWait();
+        });
+        observer.observe({ type: 'paint', buffered: true });
+      } else {
+        frame = requestAnimationFrame(() => { frame = requestAnimationFrame(finishWait); });
+      }
     });
   }
 

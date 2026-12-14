@@ -2,6 +2,7 @@
 import json, math, os, re, subprocess, sys, uuid
 import imageio_ffmpeg, numpy as np, soundfile as sf
 from scipy.signal import resample_poly
+from mix_config import parse_bgm_cfg, parse_sfx_cfg
 
 SR = 48000
 rng = np.random.default_rng(7)
@@ -301,50 +302,6 @@ def chip_impact():
     return out
 
 
-def _parse_resolved_bgm_plan(plan):
-    mode = plan.get('mode') or 'none'
-    def_vol = 0.0 if mode == 'none' else (0.18 if mode == 'file' else 0.16)
-    return {
-        'mode': mode,
-        'src': plan.get('src') if mode == 'file' else None,
-        'volume': float(plan.get('volume', def_vol)),
-        'duck': float(plan.get('duck', 0.55)),
-        'loop': bool(plan.get('loop', True)),
-    }
-
-
-def parse_bgm_cfg(raw_bgm):
-    if raw_bgm in (False, None, 'none'):
-        return {'mode': 'none', 'volume': 0.0, 'duck': 0.55, 'loop': True}
-    if isinstance(raw_bgm, str):
-        mode = raw_bgm if raw_bgm in ('ambient', 'chiptune') else 'file'
-        return {'mode': mode, 'src': raw_bgm, 'volume': 0.16 if mode != 'file' else 0.18, 'duck': 0.55, 'loop': True}
-    if isinstance(raw_bgm, dict):
-        if 'mode' in raw_bgm:
-            return _parse_resolved_bgm_plan(raw_bgm)
-        if raw_bgm.get('bake') is False:
-            return {'mode': 'none', 'volume': 0.0, 'duck': 0.0, 'loop': True}
-        if raw_bgm.get('src'):
-            return {'mode': 'file', 'src': raw_bgm['src'], 'volume': float(raw_bgm.get('volume', 0.18)), 'duck': float(raw_bgm.get('duck', 0.55)), 'loop': bool(raw_bgm.get('loop', True))}
-        preset = raw_bgm.get('preset', 'ambient')
-        if preset in (False, 'none'):
-            return {'mode': 'none', 'volume': 0.0, 'duck': 0.55, 'loop': True}
-        return {'mode': preset, 'volume': float(raw_bgm.get('volume', 0.16)), 'duck': float(raw_bgm.get('duck', 0.55)), 'loop': True}
-    return {'mode': 'ambient', 'volume': 0.16, 'duck': 0.55, 'loop': True}
-
-
-def parse_sfx_cfg(raw_sfx):
-    if raw_sfx in (False, None, 'none'):
-        return {'preset': 'none', 'volume': 0.0, 'transition': None, 'impact': None, 'events': []}
-    if isinstance(raw_sfx, str):
-        return {'preset': raw_sfx, 'volume': 0.28 if raw_sfx == 'chiptune' else 0.18, 'transition': None, 'impact': None, 'events': []}
-    if isinstance(raw_sfx, dict):
-        preset = raw_sfx.get('preset', 'soft')
-        def_vol = 0.0 if preset in (False, 'none') else (0.28 if preset == 'chiptune' else 0.18)
-        return {'preset': 'none' if preset is False else preset, 'volume': float(raw_sfx.get('volume', def_vol)), 'transition': raw_sfx.get('transition'), 'impact': raw_sfx.get('impact'), 'events': raw_sfx.get('events', [])}
-    return {'preset': 'soft', 'volume': 0.18, 'transition': None, 'impact': None, 'events': []}
-
-
 def resolve_asset(video_dir, rel_or_abs):
     return rel_or_abs if os.path.isabs(rel_or_abs) else os.path.join(video_dir, rel_or_abs)
 
@@ -481,7 +438,7 @@ def build_scene_bgm_env(secs, n: int) -> np.ndarray:
 
 def build_bgm_track(bgm_cfg, video_dir, dur, n, secs, active, has_voice, target_lufs=-15.0):
     if bgm_cfg['mode'] == 'none' or bgm_cfg['volume'] <= 0:
-        return np.zeros((n, 2), dtype=np.float32)
+        return None
     if bgm_cfg['mode'] == 'file':
         raw_mus = decode_audio_file(resolve_asset(video_dir, bgm_cfg['src']), channels=2)
         mus = loop_track(_normalize_to_lufs(raw_mus, target_lufs), n, loop=bgm_cfg['loop'])
@@ -509,6 +466,9 @@ def _load_or_synth_pair(custom_path, video_dir, chip_fn, soft_fn, preset):
 
 
 def mix_sfx_bus(data, sfx_cfg, video_dir, n):
+    custom_events = _collect_custom_sfx_events(data, sfx_cfg)
+    if not custom_events and (sfx_cfg['preset'] == 'none' or sfx_cfg['volume'] <= 0):
+        return None
     fx_st = np.zeros((n, 2), dtype=np.float32)
     if sfx_cfg['preset'] != 'none' and sfx_cfg['volume'] > 0:
         tr_sig = _load_or_synth_pair(sfx_cfg['transition'], video_dir, chip_whoosh, soft_whoosh, sfx_cfg['preset'])
@@ -518,7 +478,6 @@ def mix_sfx_bus(data, sfx_cfg, video_dir, n):
         for at in data.get('impacts', []):
             place_stereo(fx_st, imp_sig, float(at))
 
-    custom_events = _collect_custom_sfx_events(data, sfx_cfg)
     _render_custom_sfx_events(fx_st, custom_events, video_dir)
     bus_gain = sfx_cfg['volume'] if sfx_cfg['volume'] > 0 else (0.22 if custom_events and data.get('sfx') is not False else 0.0)
     return fx_st * bus_gain
@@ -564,7 +523,7 @@ def _fit_clip_samples(sig, max_len, loop):
 
 
 def mix_video_clip_tracks(data, video_dir, n):
-    clips_st = np.zeros((n, 2), dtype=np.float32)
+    clips_st = None
     for vc in data.get('videoClips', []):
         vol = float(vc.get('volume') or 0.0)
         if vol <= 0 or not vc.get('src'):
@@ -575,6 +534,8 @@ def mix_video_clip_tracks(data, video_dir, n):
         sig = decode_audio_file(full, channels=2, trim_start=float(vc.get('trim') or 0.0), speed=float(vc.get('speed') or 1.0))
         max_len = int(max(0.0, float(vc.get('maxDur') or 0.0)) * SR)
         sig = _fit_clip_samples(sig, max_len, bool(vc.get('loop')))
+        if clips_st is None:
+            clips_st = np.zeros((n, 2), dtype=np.float32)
         place_stereo(clips_st, sig, float(vc.get('at') or 0.0), vol)
     return clips_st
 
@@ -747,9 +708,11 @@ def write_master_output(mix, out, bitrate='160k', encoder=None):
 
 def _compose_foreground_bus(voice, f, vc, stem_mask):
     voice_st = np.stack([voice, voice], 1)
-    extras = f + vc
+    # 缺少音效或视频原声时跳过整轨零数组，保留旧讲解切片对附加声音的屏蔽。
+    extras = f if vc is None else vc if f is None else f + vc
+    if extras is None:
+        return voice_st
     if stem_mask is not None and stem_mask.any():
-        extras = extras.copy()
         extras[stem_mask] = 0.0
     return voice_st + extras
 
@@ -766,13 +729,21 @@ def _write_dual_stems(fg, m, out, bgm_out, dur, bitrate, bgm_bitrate, stem_mask=
     if has_fg:
         write_master_output(_limit_preserving_stem(fg, stem_mask), out, bitrate, encoder=encoder)
     bgm_written = False
-    if float(np.abs(m).max()) > 1e-5:
+    if m is not None and float(np.abs(m).max()) > 1e-5:
         write_master_output(_limit_true_peak(m), bgm_out, bgm_bitrate or '128k', encoder=encoder)
         bgm_written = True
     elif os.path.exists(bgm_out):
         os.remove(bgm_out)
     label = f'{out} + {bgm_out}' if (has_fg and bgm_written) else (bgm_out if bgm_written else f'{out} (no bgm)')
     print('written', label, round(dur, 1), 's')
+
+
+def _combine_stems(fg, music, stem_mask):
+    if music is not None:
+        if stem_mask is not None and stem_mask.any():
+            music[stem_mask] = 0.0
+        fg += music
+    return _limit_preserving_stem(fg, stem_mask)
 
 
 def main():
@@ -794,16 +765,18 @@ def main():
     audio_encoder = data.get('audioEncoder', 'auto')
 
     voice, active, has_voice, stem_mask = mix_voice_track(
-        data['scenes'], vdir, n, fallback_stem_path=(out or None), baked_scenes=data.get('bakedScenes')
+        data['scenes'], vdir, n, fallback_stem_path=data.get('fallbackStem', out or None), baked_scenes=data.get('bakedScenes')
     )
     voice = _master_voice_track(voice, has_voice, stem_mask, master_cfg, target_lufs)
     # 优先消费 JS 侧导出并对齐单一真相源的 bgmResolved，向下兼容旧版 cues.json 中的 raw bgm。
     resolved_bgm = data.get('bgmResolved')
     bgm_cfg = parse_bgm_cfg(resolved_bgm) if resolved_bgm is not None else parse_bgm_cfg(data.get('bgm'))
     m = build_bgm_track(bgm_cfg, video_dir, dur, n, secs, active, has_voice, target_lufs=target_lufs)
+    del active
     f = mix_sfx_bus(data, parse_sfx_cfg(data.get('sfx')), video_dir, n)
     vc = mix_video_clip_tracks(data, video_dir, n)
     fg = _compose_foreground_bus(voice, f, vc, stem_mask)
+    del voice, f, vc
 
     if bgm_out:
         _write_dual_stems(
@@ -812,11 +785,7 @@ def main():
         )
         return
 
-    bgm_masked = m
-    if stem_mask is not None and stem_mask.any():
-        bgm_masked = m.copy()
-        bgm_masked[stem_mask] = 0.0
-    mix = _limit_preserving_stem(bgm_masked + fg, stem_mask)
+    mix = _combine_stems(fg, m, stem_mask)
 
     write_master_output(mix, out, data.get('audioBitrate'), encoder=audio_encoder)
     print('written', out, round(dur, 1), 's')

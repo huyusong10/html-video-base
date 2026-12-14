@@ -1,4 +1,5 @@
 // 校验文档、CLI 帮助与 package.json 导出入口之间的一致性，防止参数/链接/版本号漂移
+import { resolveStageSpec } from '../../tools/render.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -103,7 +104,7 @@ test('docs links, CLI commands, bitrate defaults and package exports stay in syn
   assert.doesNotMatch(cliSource, /--bitrate\s+128k\b/, 'tools/cli.mjs: stale --bitrate 128k');
   assert.match(cliSource, /--bitrate\s+160k\b/);
   assert.doesNotMatch(readRel('skills/html-video/SKILL.md'), /--bitrate\s+128k\b/, 'SKILL.md: stale --bitrate 128k');
-  assert.match(readRel('tools/render.mjs'), /'160k'/);
+  assert.equal(resolveStageSpec({}, {}).audioBitrate, '160k');
 
   const pkg = JSON.parse(readRel('package.json'));
   const entryTargets = [

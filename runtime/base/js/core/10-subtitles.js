@@ -79,11 +79,17 @@
   };
 
   function resetSceneSubLayout() {
+    const previous = { buildSubSpec, updateSubTick, sceneScopedSpec, appliedSubSpec };
     buildSubSpec = null;
     updateSubTick = 0;
-    if (!sceneScopedSpec) return;
-    sceneScopedSpec = false;
-    applySubLayout(resolveDefaultSubSpec());
+    if (sceneScopedSpec) {
+      sceneScopedSpec = false;
+      applySubLayout(resolveDefaultSubSpec());
+    }
+    return () => {
+      ({ buildSubSpec, updateSubTick, sceneScopedSpec } = previous);
+      applySubLayout(previous.appliedSubSpec);
+    };
   }
 
   function mountSubSlot(slotEl, factory) {

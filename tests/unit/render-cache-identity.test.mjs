@@ -11,6 +11,7 @@ const prevProjectRoot = process.env.VIDEO_PROJECT_ROOT;
 process.env.VIDEO_PROJECT_ROOT = root;
 
 const { buildCachedSceneSegments } = await import('../../tools/render.mjs');
+const { sceneCacheRisk } = await import('../../tools/lib/render-cache.mjs');
 const { loadVideoSandbox } = await import('../../tools/lib/paths.mjs');
 const shared = path.join(root, 'videos/assets');
 fs.mkdirSync(shared, { recursive: true });
@@ -231,6 +232,48 @@ describe('render cache identity', () => {
       fs.writeFileSync(path.join(dir, 'js/scenes.js'), register('blue'));
       assertChanged(key, before, id);
     }
+  });
+
+  test('入口插件、配置回调和跨幕语音包络不能沿用局部缓存', () => {
+    const color = value => `V.scene({color:"${value}",duration:1,lines:[],build(){},update(){}});`;
+    const plugin = 'V.use({onRender(){document.body.style.color=V.scenes[1].color;}});';
+    for (const [id, entry] of [['inline-hook','inline'],['config-hook','config'],['external-hook','script']]) {
+      const { dir, key } = createFixture(id, color('white') + color('red'));
+      if (entry === 'config') fs.appendFileSync(path.join(dir,'video.config.js'), plugin);
+      if (entry === 'inline') fs.writeFileSync(path.join(dir,'index.html'), '<script>' + plugin + '</script>');
+      if (entry === 'script') {
+        fs.writeFileSync(path.join(dir,'index.html'), '<script src="hook.js"></script>');
+        fs.writeFileSync(path.join(dir,'hook.js'), plugin);
+      }
+      const before = key();
+      fs.writeFileSync(path.join(dir,'js/scenes.js'), color('white') + color('blue'));
+      assertChanged(key, before, id);
+      if (entry === 'script') {
+        fs.writeFileSync(path.join(dir,'hook.js'), 'fetch("/live-data")');
+        assert.match(sceneCacheRisk(dir, []), /hook\.js/);
+      }
+    }
+    const {dir,key} = createFixture('cross-energy',
+      'V.scene({duration:1,lines:["a"],build(){},update(t){this.root.textContent=V.getSceneEnergy(this,1,t)}});' + color('red'));
+    const voice = level => ({durations:[[0.5],[]],envelopes:[[[0]],[[level]]]});
+    writeVoiceData(dir, voice(3));
+    const before = key();
+    writeVoiceData(dir, voice(100));
+    assertChanged(key, before);
+  });
+
+  test('公共画面逻辑读取的配音扩展字段和全局 GL 关键帧参与缓存', () => {
+    const { dir, key } = createFixture('voice-extension',
+      'V.scene({duration:1,lines:[],build(r){r.style.color=V.voice.color;},update(){}});');
+    writeVoiceData(dir,{color:'red'});
+    const before = key();
+    writeVoiceData(dir,{color:'blue'});
+    assertChanged(key,before);
+    const {sandbox:{V}} = loadVideoSandbox(root,'voice-extension');
+    const glKey = () => buildCachedSceneSegments(V,V.config,'voice-extension',dir,4,320,180,4,'')[0].partPath;
+    const initial = glKey();
+    V.glKeys.push({t:0.2,shape:'burst'});
+    assertChanged(glKey,initial);
   });
 
   test('word anchors, previous scene voice envelope, previous layer blend and render profile', () => {

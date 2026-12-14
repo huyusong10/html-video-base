@@ -4,9 +4,31 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startEphemeralVideoServer } from '../../tools/lib/http-static.mjs';
+import { withAuditSession } from '../../tools/audit-session.mjs';
 import { withTempDir } from '../helpers/temp-dir.mjs';
 import { withSharedBrowser } from '../helpers/browser-pool.mjs';
-import { setupBuiltDemoProject } from '../helpers/fixtures.mjs';
+import { setupBuiltDemoProject, writeMinimalVideo } from '../helpers/fixtures.mjs';
+
+test('interactive HUD seeks with either the built-in or external controls', () => withTempDir('hud-', async root => {
+  for (const controlsMode of ['overlay', 'external']) {
+    writeMinimalVideo(root, controlsMode, {
+      config: `V.config={width:1280,height:720,audioSrc:false,bgm:false,ui:{hud:true,persist:false,controlsMode:"${controlsMode}"},sceneScripts:["js/scenes.js"]};`,
+    });
+  }
+  await withAuditSession({ projectRoot: root }, async session => {
+    for (const id of ['overlay', 'external']) {
+      const video = await session.openVideo(id, { mode: 'interactive' });
+      const { page } = video;
+      await page.evaluate(() => V.whenPlayerReady().then(() => true));
+      const hud = await page.locator('#hud').boundingBox();
+      assert.ok(hud);
+      await page.mouse.click(hud.x + hud.width / 2, hud.y + hud.height / 2);
+      const progress = await page.evaluate(() => V.player.getState().now / V.duration);
+      assert.ok(Math.abs(progress - 0.5) < 0.01, `${id}: ${progress}`);
+      await video.close();
+    }
+  });
+}));
 
 async function checkRecordModeAndCheckpoints(page, port) {
   await page.goto(`http://127.0.0.1:${port}/demo/?record=1`, { waitUntil: 'networkidle' });

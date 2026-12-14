@@ -1,3 +1,4 @@
+import { readSubtitleCues } from '../../runtime/base/js/src/subtitle-cues.mjs';
 // WebVTT (.vtt) 与 SubRip (.srt) 标准外挂字幕导出模块
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,21 +17,9 @@ function formatTimestamp(sec, sep) {
 }
 
 export function collectAbsoluteSubCues(V) {
-  const items = [];
-  for (const sc of (V.scenes || [])) {
-    const list = sc.subCues && sc.subCues.length ? sc.subCues : (sc.cues || []);
-    for (const c of list) {
-      const text = String(c.text || '').trim();
-      if (!text) continue;
-      items.push({
-        start: sc.start + c.start,
-        end: sc.start + c.end,
-        speaker: c.speaker || '',
-        text,
-      });
-    }
-  }
-  return items;
+  return readSubtitleCues(V.scenes || [])
+    .filter(c => c.text.trim())
+    .map(({ start, end, speaker, text }) => ({ start, end, speaker: speaker || '', text: text.trim() }));
 }
 
 function escapeVttText(text) {

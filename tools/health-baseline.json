@@ -1,0 +1,33 @@
+{
+  "runtime/base/js/core/01-registry.js": {
+    "inputs": 28
+  },
+  "runtime/base/js/core/12d-sources.js": {
+    "functions": 100
+  },
+  "runtime/base/js/core/13b-player-locale.js": {
+    "inputs": 23
+  },
+  "runtime/base/js/core/13e-player-api.js": {
+    "functions": 89,
+    "inputs": 32
+  },
+  "runtime/base/js/core/13f-player.js": {
+    "inputs": 29
+  },
+  "tests/browser/frame-and-sources.test.mjs": {
+    "functions": 88
+  },
+  "tests/browser/frame-reuse.test.mjs": {
+    "functions": 93
+  },
+  "tests/browser/player-reliability.test.mjs": {
+    "functions": 135
+  },
+  "tests/unit/components-actors.test.mjs": {
+    "functions": 81
+  },
+  "tests/unit/managed-sources-vm.test.mjs": {
+    "functions": 108
+  }
+}
